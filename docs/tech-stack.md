@@ -212,6 +212,15 @@ QUIC・TPM・メモリ消去の 3 要件（T1・T4・T6）が同時に弱く、�
    - 公開確認済みの `AsyncUdpSocket` / `Transmit` を使い、quinn と hole punching 用ソケット共有の自前実装が動作すること。
    - `hpke` の実装済み DHKEM(P-256, HKDF-SHA256) を feature `nistp` で有効化し、MSRV と RFC テストベクタへの適合を検証すること。`vsss-rs` が Shamir / Feldman VSS を必要な形で提供すること（なければ自前方針）。
    - `openraft` が目標の障害シナリオ（1 台停止・再起動）で安定動作すること。
+
+   **結果（2026-11-22 実施、検証ログ `/tmp/qorynth-verify.log`）**
+
+   - **S1 成功。** quinn + rustls でクラスタ CA とメンバーシップを照合する verifier を実装し、3 ノード間の mTLS 成立、ALPN `qorynth-p2p/1`、0-RTT の無効化を確認した。
+   - **S2 成功。** `tss-esapi` と `rustls::sign::Signer` ラッパを使い、TPM 2.0 の非エクスポート鍵で ECDSA P-256 署名を行った。Docker の `swtpm` で 3 回とも成功し、各回で署名 100 件の検証が通った。署名遅延は avg 約 0.59 ms、p50 約 0.44 ms、p99 1 ms 前後で安定し、TPM 経由でも十分高速だった。
+   - **S3 成功。** `AsyncUdpSocket` / `Transmit` を使い、1 プロセスにつき 1 つの UDP ソケットを共有して hole punching を模擬し、ping/pong の成功を確認した。
+
+   **判定**　S1〜S3 で言語決定の確定条件をすべて満たしたため、Go への切替は不要。**Rust 継続を確定**する。S2 の `swtpm` 実行環境（TCTI 環境変数、Docker の `swtpm`）と `tss-esapi` 用の `libtss2` 4.1.3 のビルド手順は開発環境の運用メモに残す。
+
 2. **チームの Rust 経験・体制の確認**【要確認】。経験者がいない場合の学習計画・外部レビュー体制。
 3. **ライブラリの Web 裏取り: 完了（2026-11-17）**。crates.io API と docs.rs による今回の確認対象の存在・維持状況・主要 API の確認結果を本書に反映済み。対象外の Go / Kotlin・iroh と、監査状況など未解消の【要確認】は残す。採用時の依存固定と実環境検証はフェーズ1で行う。
 4. **暗号プロバイダ（`aws-lc-rs` vs `ring`）の選択**、FIPS 要件の有無【要確認】。

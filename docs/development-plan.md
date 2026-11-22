@@ -9,7 +9,7 @@
 **タスク:**
 - [ ] プロトタイピング: QUICベースのP2P接続
 - [ ] Peer Discovery メカニズム（DNS-SD, mDNS, またはSignaling経由）
-- [ ] NAT Traversal（STUN/TURNまたはhole punching）
+- [ ] NAT Traversal（hole punching。外部 STUN 不使用・ICE 非採用・relay/TURN 既定オフ。詳細は [nat-traversal.md](nat-traversal.md)）
 - [ ] Signalingサーバーの実装（3ノード冗長化）
 - [ ] Signaling間の状態同期
 
