@@ -1,0 +1,3 @@
+[package]
+name = "qorynth-threshold"
+edition.workspace = true

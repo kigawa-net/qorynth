@@ -1,0 +1,10 @@
+[package]
+name = "qorynth-transport"
+edition.workspace = true
+
+[dependencies]
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
+rcgen = { version = "0.13", features = ["ring"] }
+rand = "0.9"

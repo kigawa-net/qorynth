@@ -1,0 +1,18 @@
+[workspace]
+members = [
+    "crates/qorynth-threshold",
+    "crates/qorynth-tpm",
+    "crates/qorynth-transport",
+    "crates/qorynth-node",
+    "crates/qorynth-seal",
+    "crates/qorynth-signal",
+    "crates/qorynth-approval",
+    "crates/qorynth-cli",
+]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+
+[workspace.dependencies]
+# フェーズ1 スパイクで確定

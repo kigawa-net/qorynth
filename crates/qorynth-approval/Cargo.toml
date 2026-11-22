@@ -1,0 +1,3 @@
+[package]
+name = "qorynth-approval"
+edition.workspace = true
