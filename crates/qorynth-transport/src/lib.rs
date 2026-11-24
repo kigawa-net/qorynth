@@ -7,6 +7,13 @@ use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 
+mod peer;
+mod peer_tls;
+
+pub use peer::{AuthenticatedConnection, PeerEndpoint, TransportError};
+pub use peer_tls::{PeerEndpointConfig, PeerId};
+pub use quinn::{RecvStream, SendStream, VarInt};
+
 /// ALPN protocol used by Qorynth peer connections.
 pub const ALPN_PROTOCOL: &[u8] = b"qorynth-p2p/1";
 
@@ -102,10 +109,12 @@ pub fn rustls_server_config(
     let mut roots = RootCertStore::empty();
     roots.add(ca.certificate_der.clone())?;
     let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
-    let mut config = rustls::ServerConfig::builder()
-        .with_client_cert_verifier(verifier)
-        .with_single_cert(vec![identity.certificate_der], identity.private_key)?;
+    let mut config =
+        rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(vec![identity.certificate_der], identity.private_key)?;
     config.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
+    config.max_early_data_size = 0;
     Ok(config)
 }
 
@@ -116,10 +125,12 @@ pub fn rustls_client_config(
 ) -> Result<rustls::ClientConfig, Box<dyn std::error::Error + Send + Sync>> {
     let mut roots = RootCertStore::empty();
     roots.add(ca.certificate_der.clone())?;
-    let mut config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_client_auth_cert(vec![identity.certificate_der], identity.private_key)?;
+    let mut config =
+        rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            .with_root_certificates(roots)
+            .with_client_auth_cert(vec![identity.certificate_der], identity.private_key)?;
     config.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
+    config.enable_early_data = false;
     Ok(config)
 }
 

@@ -496,6 +496,11 @@ version = "0.0.0"
 [[package]]
 name = "qorynth-node"
 version = "0.0.0"
+dependencies = [
+ "qorynth-transport",
+ "quinn",
+ "tokio",
+]
 
 [[package]]
 name = "qorynth-seal"
@@ -526,7 +531,9 @@ dependencies = [
  "quinn",
  "rand 0.9.5",
  "rcgen",
+ "ring",
  "rustls",
+ "thiserror",
  "tokio",
 ]
 

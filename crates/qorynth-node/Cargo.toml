@@ -1,3 +1,10 @@
 [package]
 name = "qorynth-node"
 edition.workspace = true
+
+[dependencies]
+qorynth-transport = { path = "../qorynth-transport" }
+
+[dev-dependencies]
+quinn = { version = "0.11", default-features = false }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

@@ -1,0 +1,63 @@
+//! Authenticated peer connections for Qorynth nodes.
+
+use std::net::SocketAddr;
+
+use qorynth_transport::AuthenticatedConnection;
+
+pub use qorynth_transport::{
+    ALPN_PROTOCOL, PeerEndpoint, PeerEndpointConfig, PeerId, RecvStream, SendStream,
+    TransportError, VarInt,
+};
+
+/// A connection between two authenticated cluster members.
+#[derive(Debug)]
+pub struct PeerConnection {
+    connection: AuthenticatedConnection,
+}
+
+impl PeerConnection {
+    /// Dial the expected member at the given address.
+    ///
+    /// When coordinating dials, the peer with the smaller ID initiates the connection.
+    pub async fn open(
+        endpoint: &PeerEndpoint,
+        addr: SocketAddr,
+        expected_peer: PeerId,
+    ) -> Result<Self, TransportError> {
+        Ok(Self {
+            connection: endpoint.connect(addr, expected_peer).await?,
+        })
+    }
+
+    /// Accept the next connection after authenticating the remote member.
+    pub async fn accept(endpoint: &PeerEndpoint) -> Result<Self, TransportError> {
+        Ok(Self {
+            connection: endpoint.accept().await?,
+        })
+    }
+
+    pub fn peer_id(&self) -> PeerId {
+        self.connection.peer_id()
+    }
+
+    pub fn remote_address(&self) -> SocketAddr {
+        self.connection.remote_address()
+    }
+
+    pub fn alpn(&self) -> &'static [u8] {
+        self.connection.alpn()
+    }
+
+    /// Open a bidirectional stream. The remote peer can accept it once data or FIN is sent.
+    pub async fn open_bi(&self) -> Result<(SendStream, RecvStream), TransportError> {
+        self.connection.open_bi().await
+    }
+
+    pub async fn accept_bi(&self) -> Result<(SendStream, RecvStream), TransportError> {
+        self.connection.accept_bi().await
+    }
+
+    pub fn close(&self, code: VarInt, reason: &[u8]) {
+        self.connection.close(code, reason);
+    }
+}
