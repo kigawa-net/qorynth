@@ -131,18 +131,19 @@ async fn three_nodes_connect_and_exchange_data_on_every_pair() -> TestResult {
 
     tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         for (outbound, inbound) in &connections {
+            let code = 42u32.into();
+            assert!(!outbound.close_revoked(inbound.peer_id(), code));
             tokio::try_join!(
                 exchange(outbound, inbound, b"dialer request", b"listener response"),
                 exchange(inbound, outbound, b"listener request", b"dialer response"),
             )?;
 
-            let code = 42u32.into();
-            outbound.close(code, b"test complete");
+            assert!(outbound.close_revoked(outbound.peer_id(), code));
             let error = inbound.accept_bi().await.unwrap_err();
             assert!(matches!(
                 error,
                 TransportError::Connection(quinn::ConnectionError::ApplicationClosed(close))
-                    if close.error_code == code && close.reason.as_ref() == b"test complete"
+                    if close.error_code == code && close.reason.as_ref() == b"peer revoked"
             ));
         }
         Ok::<_, Box<dyn Error + Send + Sync>>(())

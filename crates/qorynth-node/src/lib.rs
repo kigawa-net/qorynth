@@ -60,4 +60,9 @@ impl PeerConnection {
     pub fn close(&self, code: VarInt, reason: &[u8]) {
         self.connection.close(code, reason);
     }
+
+    /// Close this connection if its authenticated peer ID matches the revoked ID.
+    pub fn close_revoked(&self, revoked_peer: PeerId, code: VarInt) -> bool {
+        self.connection.close_revoked(revoked_peer, code)
+    }
 }

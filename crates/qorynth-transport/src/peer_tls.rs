@@ -1,7 +1,6 @@
-use std::{collections::HashSet, fmt, sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use ring::digest::{SHA256, digest};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{Resumption, verify_server_cert_signed_by_trust_anchor};
 use rustls::crypto::{CryptoProvider, verify_tls13_signature};
@@ -13,48 +12,9 @@ use rustls::{
     CertificateError, DigitallySignedStruct, DistinguishedName, RootCertStore, SignatureScheme,
 };
 
-use crate::{ALPN_PROTOCOL, TransportError};
+use crate::{ALPN_PROTOCOL, PeerId, TransportError};
 
 const PEER_SIGNATURE: SignatureScheme = SignatureScheme::ECDSA_NISTP256_SHA256;
-
-/// The full SHA-256 digest of a node's DER SubjectPublicKeyInfo.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct PeerId([u8; 32]);
-
-impl PeerId {
-    /// Derive an ID from a leaf certificate. This method does not authenticate the certificate.
-    pub fn from_certificate(cert: &CertificateDer<'_>) -> Result<Self, rustls::Error> {
-        Ok(Self::from_parsed(&ParsedCertificate::try_from(cert)?))
-    }
-
-    fn from_parsed(cert: &ParsedCertificate<'_>) -> Self {
-        Self::from_spki(cert.subject_public_key_info().as_ref())
-    }
-
-    /// Derive an ID from a DER-encoded SubjectPublicKeyInfo.
-    pub fn from_spki(spki_der: &[u8]) -> Self {
-        let mut id = [0; 32];
-        id.copy_from_slice(digest(&SHA256, spki_der).as_ref());
-        Self(id)
-    }
-
-    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
-
-    pub const fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-}
-
-impl fmt::Display for PeerId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for byte in self.0 {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
-    }
-}
 
 /// Credentials, a trusted node membership snapshot, and a per-handshake deadline.
 #[derive(Clone)]
@@ -227,7 +187,7 @@ impl ServerCertVerifier for ExpectedServerVerifier {
         )?;
         // The expected ID has already been checked against trusted membership. Its SPKI
         // pin is the subject identity check for this dial, independent of the UDP address.
-        let actual = PeerId::from_parsed(&parsed);
+        let actual = PeerId::from_spki(parsed.subject_public_key_info().as_ref());
         if actual != self.expected_peer {
             return Err(rejected_peer(TransportError::UnexpectedPeer {
                 expected: self.expected_peer,

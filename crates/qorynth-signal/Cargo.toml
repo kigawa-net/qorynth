@@ -1,3 +1,10 @@
 [package]
 name = "qorynth-signal"
 edition.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "qorynth-signal"
+path = "src/main.rs"

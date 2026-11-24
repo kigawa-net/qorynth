@@ -2,6 +2,7 @@
 members = [
     "crates/qorynth-threshold",
     "crates/qorynth-tpm",
+    "crates/qorynth-proto",
     "crates/qorynth-transport",
     "crates/qorynth-node",
     "crates/qorynth-seal",
@@ -15,4 +16,18 @@ resolver = "3"
 edition = "2024"
 
 [workspace.dependencies]
-# フェーズ1 スパイクで確定
+bytes = "1"
+postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
+qorynth-proto = { path = "crates/qorynth-proto" }
+qorynth-transport = { path = "crates/qorynth-transport" }
+quinn = { version = "0.11", default-features = false }
+rand = "0.9"
+rcgen = { version = "0.13", features = ["ring"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = { version = "0.11.1", default-features = false }
+thiserror = "2"
+tokio = "1"
+tracing = "0.1"
+tss-esapi = { version = "7.6", features = ["generate-bindings"] }

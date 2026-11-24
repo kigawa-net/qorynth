@@ -11,11 +11,14 @@ mod peer;
 mod peer_tls;
 
 pub use peer::{AuthenticatedConnection, PeerEndpoint, TransportError};
-pub use peer_tls::{PeerEndpointConfig, PeerId};
+pub use peer_tls::PeerEndpointConfig;
 pub use quinn::{RecvStream, SendStream, VarInt};
 
+/// Compatibility alias for the shared node identity.
+pub type PeerId = qorynth_proto::NodeId;
+
 /// ALPN protocol used by Qorynth peer connections.
-pub const ALPN_PROTOCOL: &[u8] = b"qorynth-p2p/1";
+pub const ALPN_PROTOCOL: &[u8] = qorynth_proto::ALPN_P2P;
 
 /// Exchange a probe datagram and receive the address observed by a remote peer.
 pub async fn udp_hole_punch_probe(
@@ -152,7 +155,7 @@ pub fn quinn_client_config(
 
 /// Create a Quinn client endpoint bound to an ephemeral IPv4 UDP port.
 pub fn quinn_client_endpoint() -> std::io::Result<Endpoint> {
-    Endpoint::client("127.0.0.1:0".parse().expect("static socket address"))
+    Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))
 }
 
 /// Construct a server name for Quinn's TLS verification path.

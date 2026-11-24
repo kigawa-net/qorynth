@@ -204,4 +204,14 @@ impl AuthenticatedConnection {
     pub fn close(&self, code: VarInt, reason: &[u8]) {
         self.inner.close(code, reason);
     }
+
+    /// Close this connection if its authenticated peer ID matches the revoked ID.
+    /// The caller supplies the revocation event and the application close code.
+    pub fn close_revoked(&self, revoked_peer: PeerId, code: VarInt) -> bool {
+        if self.peer_id != revoked_peer {
+            return false;
+        }
+        self.close(code, b"peer revoked");
+        true
+    }
 }

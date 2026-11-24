@@ -3,7 +3,7 @@ name = "qorynth-tpm"
 edition.workspace = true
 
 [dependencies]
-tss-esapi = { version = "7.6", features = ["generate-bindings"] }
-rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
-ring = "0.17"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tss-esapi.workspace = true
+rustls = { workspace = true, features = ["tls12"] }
+ring.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
