@@ -5,11 +5,13 @@ use std::net::SocketAddr;
 use qorynth_transport::AuthenticatedConnection;
 
 pub use qorynth_transport::{
-    ALPN_PROTOCOL, PeerEndpoint, PeerEndpointConfig, PeerId, RecvStream, SendStream,
-    TransportError, VarInt,
+    ALPN_PROTOCOL, DUPLICATE_CONNECTION_CODE, PeerEndpoint, PeerEndpointConfig, PeerId,
+    PeerTransportConfig, RecvStream, SendStream, TransportError, VarInt,
 };
 
 /// A connection between two authenticated cluster members.
+///
+/// Keep this handle alive while using its streams. Dropping it closes the connection.
 #[derive(Debug)]
 pub struct PeerConnection {
     connection: AuthenticatedConnection,

@@ -1,7 +1,8 @@
 use std::{
+    collections::HashMap,
     io,
     net::{SocketAddr, UdpSocket},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -12,6 +13,14 @@ use thiserror::Error;
 use tokio::time::timeout;
 
 use crate::{ALPN_PROTOCOL, PeerEndpointConfig, PeerId, RecvStream, SendStream, VarInt};
+
+/// QUIC application close code for a connection that lost duplicate selection.
+pub const DUPLICATE_CONNECTION_CODE: VarInt = VarInt::from_u32(0x100);
+
+struct RegisteredConnection {
+    rank: [u8; 32],
+    connection: quinn::Connection,
+}
 
 #[derive(Debug, Error)]
 pub enum TransportError {
@@ -29,6 +38,12 @@ pub enum TransportError {
     UnsupportedLocalKey,
     #[error("peer {0} is not an authorized member")]
     NotMember(PeerId),
+    #[error("another authenticated connection to peer {0} was selected")]
+    DuplicatePeer(PeerId),
+    #[error("cannot derive a connection rank from the QUIC TLS session")]
+    ConnectionRank,
+    #[error("invalid peer transport configuration: {0}")]
+    InvalidTransportConfig(&'static str),
     #[error("expected peer {expected}, got {actual}")]
     UnexpectedPeer { expected: PeerId, actual: PeerId },
     #[error("cannot initiate QUIC connection: {0}")]
@@ -54,6 +69,7 @@ pub enum TransportError {
 pub struct PeerEndpoint {
     endpoint: Endpoint,
     config: Arc<PeerEndpointConfig>,
+    connections: Arc<Mutex<HashMap<PeerId, RegisteredConnection>>>,
 }
 
 impl PeerEndpoint {
@@ -90,6 +106,7 @@ impl PeerEndpoint {
         Ok(Self {
             endpoint,
             config: Arc::new(config),
+            connections: Arc::default(),
         })
     }
 
@@ -119,7 +136,7 @@ impl PeerEndpoint {
             // the client certificate. The listener signals successful verification with
             // an empty, finished unidirectional stream before any application streams.
             connection.inner.accept_uni().await?.read_to_end(0).await?;
-            Ok(connection)
+            self.register(connection, None)
         })
         .await
         .map_err(|_| TransportError::HandshakeTimeout(deadline))?
@@ -135,11 +152,90 @@ impl PeerEndpoint {
         let deadline = self.config.handshake_timeout;
         timeout(deadline, async {
             let connection = AuthenticatedConnection::new(incoming.await?)?;
-            connection.inner.open_uni().await?.finish()?;
-            Ok(connection)
+            let confirmation = connection.inner.open_uni().await?;
+            self.register(connection, Some(confirmation))
         })
         .await
         .map_err(|_| TransportError::HandshakeTimeout(deadline))?
+    }
+
+    fn register(
+        &self,
+        connection: AuthenticatedConnection,
+        confirmation: Option<SendStream>,
+    ) -> Result<AuthenticatedConnection, TransportError> {
+        let peer = connection.peer_id;
+        // Keep the membership read lock through registration so a handshake that raced
+        // with removal cannot add a connection after set_members followed by revoke.
+        let members = self.config.read_members();
+        if !members.contains(&peer) {
+            connection.close(0u32.into(), b"peer is not a member");
+            return Err(TransportError::NotMember(peer));
+        }
+
+        // All entries use the single verified ALPN. Both ends keep the connection
+        // with the larger TLS exporter value so crossing dials cannot each close
+        // the connection the other end selected.
+        let mut rank = [0; 32];
+        connection
+            .inner
+            .export_keying_material(&mut rank, b"EXPORTER-qorynth-p2p/1-duplicate", b"")
+            .map_err(|_| TransportError::ConnectionRank)?;
+        let mut connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(error) = connection.inner.close_reason() {
+            return Err(error.into());
+        }
+        if connections
+            .get(&peer)
+            .is_some_and(|old| old.rank >= rank && old.connection.close_reason().is_none())
+        {
+            connection.close(DUPLICATE_CONNECTION_CODE, b"duplicate peer connection");
+            return Err(TransportError::DuplicatePeer(peer));
+        }
+        if let Some(mut confirmation) = confirmation {
+            confirmation.finish()?;
+        }
+        let inner = connection.inner.clone();
+        if let Some(old) = connections.insert(
+            peer,
+            RegisteredConnection {
+                rank,
+                connection: inner.clone(),
+            },
+        ) {
+            old.connection
+                .close(DUPLICATE_CONNECTION_CODE, b"duplicate peer connection");
+        }
+
+        let registry = Arc::downgrade(&self.connections);
+        tokio::spawn(async move {
+            inner.closed().await;
+            if let Some(registry) = registry.upgrade() {
+                let mut connections = registry.lock().unwrap_or_else(PoisonError::into_inner);
+                if connections.get(&peer).is_some_and(|registered| {
+                    registered.connection.stable_id() == inner.stable_id()
+                }) {
+                    connections.remove(&peer);
+                }
+            }
+        });
+        Ok(connection)
+    }
+
+    /// Close and unregister the peer's current connection, if present.
+    ///
+    /// Remove the ID from the config's membership first to reject future connections.
+    pub fn revoke(&self, peer_id: PeerId, code: VarInt) {
+        let mut connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(registered) = connections.remove(&peer_id) {
+            registered.connection.close(code, b"peer revoked");
+        }
     }
 
     /// Close the endpoint and all its connections with an application error code.
@@ -154,10 +250,22 @@ impl PeerEndpoint {
 }
 
 /// A QUIC connection with a verified peer identity and the Qorynth ALPN.
+///
+/// Keep this handle alive while using its streams. Dropping it closes the connection.
 #[derive(Debug)]
 pub struct AuthenticatedConnection {
     inner: quinn::Connection,
     peer_id: PeerId,
+}
+
+impl Drop for AuthenticatedConnection {
+    fn drop(&mut self) {
+        // The registry and close watcher hold Quinn handles, so Quinn's implicit close
+        // cannot detect when the application drops its last authenticated handle.
+        if self.inner.close_reason().is_none() {
+            self.inner.close(0u32.into(), b"");
+        }
+    }
 }
 
 impl AuthenticatedConnection {
@@ -215,3 +323,6 @@ impl AuthenticatedConnection {
         true
     }
 }
+
+#[cfg(test)]
+mod tests;

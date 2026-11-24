@@ -10,8 +10,8 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 mod peer;
 mod peer_tls;
 
-pub use peer::{AuthenticatedConnection, PeerEndpoint, TransportError};
-pub use peer_tls::PeerEndpointConfig;
+pub use peer::{AuthenticatedConnection, DUPLICATE_CONNECTION_CODE, PeerEndpoint, TransportError};
+pub use peer_tls::{PeerEndpointConfig, PeerTransportConfig};
 pub use quinn::{RecvStream, SendStream, VarInt};
 
 /// Compatibility alias for the shared node identity.

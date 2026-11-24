@@ -1,6 +1,12 @@
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    sync::{Arc, PoisonError, RwLock, RwLockReadGuard},
+    time::{Duration, Instant},
+};
 
+use qorynth_proto::ProtocolConfig;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use quinn::{TransportConfig, VarInt};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{Resumption, verify_server_cert_signed_by_trust_anchor};
 use rustls::crypto::{CryptoProvider, verify_tls13_signature};
@@ -16,13 +22,83 @@ use crate::{ALPN_PROTOCOL, PeerId, TransportError};
 
 const PEER_SIGNATURE: SignatureScheme = SignatureScheme::ECDSA_NISTP256_SHA256;
 
-/// Credentials, a trusted node membership snapshot, and a per-handshake deadline.
+/// QUIC liveness and flow-control limits for both incoming and outgoing connections.
+#[derive(Clone, Debug)]
+pub struct PeerTransportConfig {
+    pub keep_alive: Duration,
+    pub idle_timeout: Duration,
+    pub max_concurrent_bidi_streams: u32,
+    /// Incoming unidirectional streams, including the authentication confirmation.
+    pub max_concurrent_uni_streams: u32,
+    pub receive_window: VarInt,
+    pub stream_receive_window: VarInt,
+    pub send_window: u64,
+}
+
+impl Default for PeerTransportConfig {
+    fn default() -> Self {
+        let protocol = ProtocolConfig::default();
+        Self {
+            keep_alive: protocol.keep_alive,
+            idle_timeout: protocol.idle_timeout,
+            max_concurrent_bidi_streams: 16,
+            max_concurrent_uni_streams: 2,
+            receive_window: (1024u32 * 1024).into(),
+            stream_receive_window: (256u32 * 1024).into(),
+            send_window: 1024 * 1024,
+        }
+    }
+}
+
+impl PeerTransportConfig {
+    fn build(&self) -> Result<Arc<TransportConfig>, TransportError> {
+        if self.max_concurrent_uni_streams == 0 {
+            return Err(TransportError::InvalidTransportConfig(
+                "at least one unidirectional stream is required for authentication",
+            ));
+        }
+        if self.keep_alive.is_zero() {
+            return Err(TransportError::InvalidTransportConfig(
+                "keep-alive interval must be nonzero",
+            ));
+        }
+        if self.idle_timeout.as_millis() == 0 {
+            return Err(TransportError::InvalidTransportConfig(
+                "idle timeout must be at least one millisecond",
+            ));
+        }
+        let idle_timeout = self.idle_timeout.try_into().map_err(|_| {
+            TransportError::InvalidTransportConfig("idle timeout exceeds the QUIC limit")
+        })?;
+        if Instant::now()
+            .checked_add(self.keep_alive.max(self.idle_timeout))
+            .is_none()
+        {
+            return Err(TransportError::InvalidTransportConfig(
+                "timer interval exceeds the platform limit",
+            ));
+        }
+        let mut transport = TransportConfig::default();
+        transport
+            .keep_alive_interval(Some(self.keep_alive))
+            .max_idle_timeout(Some(idle_timeout))
+            .max_concurrent_bidi_streams(self.max_concurrent_bidi_streams.into())
+            .max_concurrent_uni_streams(self.max_concurrent_uni_streams.into())
+            .receive_window(self.receive_window)
+            .stream_receive_window(self.stream_receive_window)
+            .send_window(self.send_window);
+        Ok(Arc::new(transport))
+    }
+}
+
+/// Credentials, shared trusted node membership, and per-connection settings.
 #[derive(Clone)]
 pub struct PeerEndpointConfig {
     roots: Arc<RootCertStore>,
     identity: Arc<SingleCertAndKey>,
     provider: Arc<CryptoProvider>,
-    members: Arc<HashSet<PeerId>>,
+    members: Arc<RwLock<HashSet<PeerId>>>,
+    transport: Arc<TransportConfig>,
     pub(crate) local_peer_id: PeerId,
     pub(crate) handshake_timeout: Duration,
 }
@@ -51,10 +127,36 @@ impl PeerEndpointConfig {
             roots: Arc::new(roots),
             identity: Arc::new(SingleCertAndKey::from(identity)),
             provider,
-            members: Arc::new(members.into_iter().collect()),
+            members: Arc::new(RwLock::new(members.into_iter().collect())),
+            transport: PeerTransportConfig::default().build()?,
             local_peer_id,
             handshake_timeout,
         })
+    }
+
+    /// Replace the trusted membership for this config, its clones, and endpoints using them.
+    /// To also close existing connections, call `PeerEndpoint::revoke` after this update.
+    pub fn set_members(&self, members: impl IntoIterator<Item = PeerId>) {
+        let members = members.into_iter().collect();
+        *self.members.write().unwrap_or_else(PoisonError::into_inner) = members;
+    }
+
+    /// Return a snapshot of the current trusted membership.
+    pub fn members(&self) -> HashSet<PeerId> {
+        self.read_members().clone()
+    }
+
+    /// Set transport limits for endpoints subsequently bound using this config.
+    pub fn with_transport_config(
+        mut self,
+        transport: PeerTransportConfig,
+    ) -> Result<Self, TransportError> {
+        self.transport = transport.build()?;
+        Ok(self)
+    }
+
+    pub(crate) fn read_members(&self) -> RwLockReadGuard<'_, HashSet<PeerId>> {
+        self.members.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn server_config(&self) -> Result<quinn::ServerConfig, TransportError> {
@@ -76,9 +178,7 @@ impl PeerEndpointConfig {
 
         let mut config =
             quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
-        let mut transport = quinn::TransportConfig::default();
-        transport.max_concurrent_uni_streams(0u32.into());
-        config.transport_config(Arc::new(transport));
+        config.transport_config(self.transport.clone());
         Ok(config)
     }
 
@@ -86,13 +186,14 @@ impl PeerEndpointConfig {
         &self,
         expected_peer: PeerId,
     ) -> Result<quinn::ClientConfig, TransportError> {
-        if !self.members.contains(&expected_peer) {
+        if !self.read_members().contains(&expected_peer) {
             return Err(TransportError::NotMember(expected_peer));
         }
         let verifier = ExpectedServerVerifier {
             roots: self.roots.clone(),
             provider: self.provider.clone(),
             expected_peer,
+            members: self.members.clone(),
         };
         let mut tls = rustls::ClientConfig::builder_with_provider(self.provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -105,9 +206,7 @@ impl PeerEndpointConfig {
         tls.resumption = Resumption::disabled();
 
         let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-        let mut transport = quinn::TransportConfig::default();
-        transport.max_concurrent_uni_streams(1u32.into());
-        config.transport_config(Arc::new(transport));
+        config.transport_config(self.transport.clone());
         Ok(config)
     }
 }
@@ -115,7 +214,7 @@ impl PeerEndpointConfig {
 #[derive(Debug)]
 struct MemberClientVerifier {
     webpki: Arc<dyn ClientCertVerifier>,
-    members: Arc<HashSet<PeerId>>,
+    members: Arc<RwLock<HashSet<PeerId>>>,
 }
 
 impl ClientCertVerifier for MemberClientVerifier {
@@ -131,7 +230,12 @@ impl ClientCertVerifier for MemberClientVerifier {
     ) -> Result<ClientCertVerified, rustls::Error> {
         let verified = self.webpki.verify_client_cert(cert, intermediates, now)?;
         let peer_id = PeerId::from_certificate(cert)?;
-        if !self.members.contains(&peer_id) {
+        if !self
+            .members
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&peer_id)
+        {
             return Err(rejected_peer(TransportError::NotMember(peer_id)));
         }
         Ok(verified)
@@ -166,6 +270,7 @@ struct ExpectedServerVerifier {
     roots: Arc<RootCertStore>,
     provider: Arc<CryptoProvider>,
     expected_peer: PeerId,
+    members: Arc<RwLock<HashSet<PeerId>>>,
 }
 
 impl ServerCertVerifier for ExpectedServerVerifier {
@@ -185,14 +290,21 @@ impl ServerCertVerifier for ExpectedServerVerifier {
             now,
             self.provider.signature_verification_algorithms.all,
         )?;
-        // The expected ID has already been checked against trusted membership. Its SPKI
-        // pin is the subject identity check for this dial, independent of the UDP address.
+        // The SPKI pin authenticates the expected peer independently of its UDP address.
         let actual = PeerId::from_spki(parsed.subject_public_key_info().as_ref());
         if actual != self.expected_peer {
             return Err(rejected_peer(TransportError::UnexpectedPeer {
                 expected: self.expected_peer,
                 actual,
             }));
+        }
+        if !self
+            .members
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&actual)
+        {
+            return Err(rejected_peer(TransportError::NotMember(actual)));
         }
         Ok(ServerCertVerified::assertion())
     }

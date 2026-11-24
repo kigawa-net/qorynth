@@ -4,6 +4,6 @@ edition.workspace = true
 
 [dependencies]
 tss-esapi.workspace = true
-rustls = { workspace = true, features = ["tls12"] }
+rustls.workspace = true
 ring.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
