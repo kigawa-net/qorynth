@@ -10,5 +10,15 @@ name = "qorynth-signal"
 path = "src/main.rs"
 
 [dependencies]
+bytes.workspace = true
 qorynth-proto.workspace = true
+qorynth-transport.workspace = true
+quinn.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+qorynth-node.path = "../qorynth-node"
+qorynth-transport = { workspace = true, features = ["test-util"] }
+rustls.workspace = true

@@ -296,3 +296,15 @@ fn identity_role_and_defaults_are_stable() {
     assert_eq!(config.connect_ttl, Duration::from_secs(30));
     assert_eq!(config.max_seq_jump, 100_000);
 }
+
+#[test]
+fn client_msg_variant_indexes_are_stable_and_subscribe_is_last() {
+    assert_eq!(
+        &encode_frame(&ClientMsg::Observe, 16).unwrap()[..],
+        &[0, 0, 0, 1, 4]
+    );
+    assert_eq!(
+        &encode_frame(&ClientMsg::Subscribe, 16).unwrap()[..],
+        &[0, 0, 0, 1, 5]
+    );
+}

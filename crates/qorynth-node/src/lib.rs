@@ -1,5 +1,7 @@
 //! Authenticated peer connections for Qorynth nodes.
 
+pub mod signal_client;
+
 use std::net::SocketAddr;
 
 use qorynth_transport::AuthenticatedConnection;

@@ -46,6 +46,10 @@ pub enum ClientMsg {
     Connect(SignedConnect),
     Accept(SignedAccept),
     Observe,
+    /// Turn this stream into the long-lived push channel. Signal answers
+    /// `Acknowledged`, then keeps writing `IncomingConnect` / `IncomingAccept` frames.
+    /// Appended last to keep earlier postcard variant indexes stable.
+    Subscribe,
 }
 
 /// Responses share the request stream. IncomingConnect and IncomingAccept
