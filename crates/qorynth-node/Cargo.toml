@@ -6,12 +6,15 @@ edition.workspace = true
 bytes.workspace = true
 qorynth-proto.workspace = true
 qorynth-transport.workspace = true
+postcard.workspace = true
 quinn.workspace = true
+serde.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
 qorynth-transport = { workspace = true, features = ["test-util"] }
 quinn.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "test-util"] }

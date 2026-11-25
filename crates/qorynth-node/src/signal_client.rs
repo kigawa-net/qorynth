@@ -37,12 +37,19 @@ pub type SharedSigner = Arc<dyn RecordSigner + Send + Sync>;
 /// Source of strictly increasing record sequence numbers.
 pub trait SeqSource: Send + Sync {
     fn next_seq(&self) -> u64;
+
+    /// Fallible variant used by the heartbeat. Durable sources return `None` when the
+    /// new counter value could not be persisted, and the heartbeat then skips that round.
+    fn try_next_seq(&self) -> Option<u64> {
+        Some(self.next_seq())
+    }
 }
 
 /// In-memory sequence counter starting at 1.
 ///
 /// Not persisted: after a node restart the counter starts over and Signal refuses the
-/// records as stale until the old one expires. Durable sequences belong to the M3 StateStore.
+/// records as stale until the old one expires. Use [`crate::state_store::StoreSeq`] for a
+/// counter that survives restarts.
 #[derive(Debug)]
 pub struct AtomicSeq(AtomicU64);
 
@@ -298,10 +305,13 @@ async fn heartbeat(
     let mut ticker = tokio::time::interval(period);
     loop {
         ticker.tick().await;
+        let Some(next) = seq.try_next_seq() else {
+            continue;
+        };
         let body = PeerRecordBody {
             node_id: local_id,
             role: Role::Node,
-            seq: seq.next_seq(),
+            seq: next,
             candidates: Vec::new(),
             ttl_secs,
             tombstone: false,

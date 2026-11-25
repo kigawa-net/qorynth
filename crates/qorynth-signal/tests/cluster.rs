@@ -11,6 +11,7 @@ use bytes::BytesMut;
 use qorynth_node::signal_client::{
     AtomicSeq, SeqSource, SharedSigner, SignalError, SignalEvent, SignalSet, SignalTarget,
 };
+use qorynth_node::state_store::{FileStateStore, StateStore, StoreSeq};
 use qorynth_proto::{
     AcceptBody, Candidate, CandidateKind, CandidateScope, ClientMsg, ConnectBody, NodeId,
     PeerRecordBody, ProtocolConfig, RingSigner, Role, ServerMsg, SignedRecord, decode_frame,
@@ -150,6 +151,10 @@ impl Cluster {
     }
 
     fn node_set(&self, index: usize) -> SignalSet {
+        self.node_set_with_seq(index, Arc::new(AtomicSeq::default()))
+    }
+
+    fn node_set_with_seq(&self, index: usize, seq: Arc<dyn SeqSource>) -> SignalSet {
         let party = &self.nodes[index];
         let config = party
             .endpoint_config(&self.ca, &self.members)
@@ -157,7 +162,6 @@ impl Cluster {
             .unwrap();
         let endpoint = PeerEndpoint::bind(LOOPBACK, config).unwrap();
         let signer: SharedSigner = party.signer.clone();
-        let seq: Arc<dyn SeqSource> = Arc::new(AtomicSeq::default());
         SignalSet::start(endpoint, self.targets(), signer, seq, protocol())
     }
 
@@ -546,4 +550,51 @@ async fn requests_over_the_rate_limit_are_rejected_but_the_connection_survives()
         raws[1].rpc(&ClientMsg::Observe).await,
         ServerMsg::Observed(_)
     ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn persistent_seq_survives_a_node_restart() {
+    let cluster = Cluster::start(RateLimitConfig::default()).await;
+    let dir = std::env::temp_dir().join(format!("qorynth-restart-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("state");
+    let observer = cluster.node_set(1);
+    let id = cluster.nodes[0].id;
+    let store: Arc<dyn StateStore> = Arc::new(FileStateStore::open(&path).unwrap());
+    let first = cluster.node_set_with_seq(0, Arc::new(StoreSeq(store.clone())));
+    eventually("first run publishes several records", || {
+        let observer = &observer;
+        async move { observer.lookup(id).await.is_some_and(|f| f.body.seq >= 10) }
+    })
+    .await;
+    first.shutdown().await;
+    drop(store);
+    let before = observer.lookup(id).await.unwrap().body.seq;
+
+    // "Restart": reopen the same file. A fresh in-memory counter would restart at 1 and
+    // Signal would keep serving the old, higher sequence.
+    let store: Arc<dyn StateStore> = Arc::new(FileStateStore::open(&path).unwrap());
+    let second = cluster.node_set_with_seq(0, Arc::new(StoreSeq(store.clone())));
+    // Signal ignores stale sequences, so the stored record changes only if the new run
+    // publishes a higher one. A counter that restarted at 1 would never get there within
+    // the wait.
+    let advanced = timeout(STEP, async {
+        loop {
+            let current = observer.lookup(id).await.map(|f| f.body.seq);
+            if current.is_some_and(|seq| seq != before) {
+                break current;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    let advanced = advanced.expect("sequence did not advance after restart");
+    assert!(
+        advanced > Some(before),
+        "sequence went backwards: {advanced:?} <= {before}"
+    );
+    second.shutdown().await;
+    assert!(store.next_seq().unwrap() > before + 1);
+    observer.shutdown().await;
+    std::fs::remove_dir_all(dir).unwrap();
 }

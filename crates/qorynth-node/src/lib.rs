@@ -1,6 +1,10 @@
 //! Authenticated peer connections for Qorynth nodes.
 
+pub mod candidates;
+pub mod connector;
+pub mod discovery;
 pub mod signal_client;
+pub mod state_store;
 
 use std::net::SocketAddr;
 
@@ -17,6 +21,12 @@ pub use qorynth_transport::{
 #[derive(Debug)]
 pub struct PeerConnection {
     connection: AuthenticatedConnection,
+}
+
+impl From<AuthenticatedConnection> for PeerConnection {
+    fn from(connection: AuthenticatedConnection) -> Self {
+        Self { connection }
+    }
 }
 
 impl PeerConnection {

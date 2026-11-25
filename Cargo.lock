@@ -568,9 +568,12 @@ name = "qorynth-node"
 version = "0.0.0"
 dependencies = [
  "bytes",
+ "postcard",
  "qorynth-proto",
  "qorynth-transport",
  "quinn",
+ "serde",
+ "sha2",
  "thiserror",
  "tokio",
  "tracing",
