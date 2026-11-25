@@ -3,6 +3,7 @@
 pub mod candidates;
 pub mod connector;
 pub mod discovery;
+pub mod puncher;
 pub mod signal_client;
 pub mod state_store;
 

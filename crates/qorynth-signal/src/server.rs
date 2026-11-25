@@ -110,12 +110,31 @@ pub struct SignalServer {
 
 impl SignalServer {
     pub fn bind(cfg: SignalConfig) -> Result<Self, SignalError> {
+        let endpoint_cfg = Self::endpoint_config(&cfg)?;
+        let endpoint = PeerEndpoint::bind(cfg.listen, endpoint_cfg)?;
+        Ok(Self::with_endpoint(cfg, endpoint))
+    }
+
+    /// Like [`SignalServer::bind`] but serves on a caller-provided socket instead of binding
+    /// `cfg.listen` (for example a simulated network socket in tests).
+    pub fn bind_with_socket(
+        cfg: SignalConfig,
+        socket: Arc<dyn quinn::AsyncUdpSocket>,
+    ) -> Result<Self, SignalError> {
+        let endpoint_cfg = Self::endpoint_config(&cfg)?;
+        let endpoint = PeerEndpoint::from_abstract_socket(socket, endpoint_cfg)?;
+        Ok(Self::with_endpoint(cfg, endpoint))
+    }
+
+    fn endpoint_config(cfg: &SignalConfig) -> Result<PeerEndpointConfig, SignalError> {
         // SignalSync is accepted for replication; only configured Signal peers may use it.
-        let endpoint_cfg = cfg
+        Ok(cfg
             .endpoint
             .clone()
-            .with_alpns([Alpn::Signal, Alpn::SignalSync])?;
-        let endpoint = PeerEndpoint::bind(cfg.listen, endpoint_cfg)?;
+            .with_alpns([Alpn::Signal, Alpn::SignalSync])?)
+    }
+
+    fn with_endpoint(cfg: SignalConfig, endpoint: PeerEndpoint) -> Self {
         let sync = cfg.sync.clone();
         let shared = Arc::new(Shared {
             limiter: Mutex::new(RateLimiter::new(cfg.rate_limit)),
@@ -126,10 +145,10 @@ impl SignalServer {
             next_generation: AtomicU64::new(1),
         });
         let server = Self { endpoint, shared };
-        Ok(match sync {
+        match sync {
             Some(sync) => server.with_sync(sync),
             None => server,
-        })
+        }
     }
 
     /// Enable replication with the configured peers. Replaces any earlier setting only
