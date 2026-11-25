@@ -113,6 +113,18 @@ mod tests {
     }
 
     #[test]
+    fn default_bucket_rejects_request_51_without_refill() {
+        let cfg = RateLimitConfig::default();
+        assert_eq!(cfg.window, Duration::from_secs(10));
+        let mut limiter = RateLimiter::new(cfg);
+        let now = Instant::now();
+        for _ in 0..50 {
+            assert!(limiter.check(id(1), now));
+        }
+        assert!(!limiter.check(id(1), now));
+    }
+
+    #[test]
     fn allows_burst_then_denies() {
         let mut l = limiter(3, 10);
         let now = Instant::now();

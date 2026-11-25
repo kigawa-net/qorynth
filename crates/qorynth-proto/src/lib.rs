@@ -12,7 +12,9 @@ pub use signed::{
     SignedAccept, SignedConnect, SignedRecord, sign_accept, sign_connect, sign_record,
     verify_accept, verify_connect, verify_record,
 };
-pub use wire::{Candidate, CandidateKind, CandidateScope, ClientMsg, Role, ServerMsg, SyncMsg};
+pub use wire::{
+    Candidate, CandidateKind, CandidateScope, ClientMsg, RejectReason, Role, ServerMsg, SyncMsg,
+};
 
 use std::{fmt, time::Duration};
 

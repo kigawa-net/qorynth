@@ -1,6 +1,7 @@
 //! Signaling server: record registry, observation, connect/accept relay over mTLS QUIC.
 
 use std::{
+    collections::HashMap,
     net::SocketAddr,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
@@ -11,8 +12,9 @@ use std::{
 
 use bytes::BytesMut;
 use qorynth_proto::{
-    ClientMsg, FrameError, NodeId, ProtocolConfig, ServerMsg, SignedAccept, SignedConnect, SyncMsg,
-    decode_frame, encode_frame, verify_accept, verify_connect,
+    ClientMsg, FrameError, NodeId, ProtocolConfig, RejectReason, ServerMsg, SignatureError,
+    SignedAccept, SignedConnect, SyncMsg, decode_frame, encode_frame, verify_accept,
+    verify_connect,
 };
 use qorynth_transport::{
     Alpn, AuthenticatedConnection, PeerEndpoint, PeerEndpointConfig, RecvStream, SendStream,
@@ -24,7 +26,7 @@ use tokio::{sync::mpsc, task::JoinSet, time::timeout};
 use crate::{
     RateLimitConfig, RateLimiter, RecordStore, Subscribers, SyncConfig, SyncControl, SyncMesh,
     VerifiedRecord,
-    registry::ApplyOutcome,
+    registry::{ApplyError, ApplyOutcome},
     sync::{SharedStore, SharedSubscribers},
 };
 
@@ -81,6 +83,7 @@ struct Shared {
     subscribers: SharedSubscribers,
     mesh: OnceLock<SyncMesh>,
     limiter: Mutex<RateLimiter>,
+    connect_seqs: Mutex<HashMap<NodeId, u64>>,
     next_generation: AtomicU64,
 }
 
@@ -139,6 +142,7 @@ impl SignalServer {
         let shared = Arc::new(Shared {
             limiter: Mutex::new(RateLimiter::new(cfg.rate_limit)),
             cfg,
+            connect_seqs: Mutex::default(),
             store: Arc::new(Mutex::new(RecordStore::new())),
             subscribers: Arc::new(Mutex::new(Subscribers::new())),
             mesh: OnceLock::new(),
@@ -293,7 +297,12 @@ async fn handle_stream(
     let allowed = lock(&shared.limiter).check(peer, Instant::now());
     if !allowed {
         audit(peer, kind, "rate_limited");
-        let _ = respond(&mut send, &ServerMsg::Rejected, shared.cfg.max_frame).await;
+        let _ = respond(
+            &mut send,
+            &ServerMsg::Rejected(RejectReason::RateLimited),
+            shared.cfg.max_frame,
+        )
+        .await;
         return;
     }
 
@@ -359,7 +368,7 @@ fn process(
                 Ok(verified) => verified,
                 Err(error) => {
                     tracing::warn!(node = %peer, %error, "register: bad signature");
-                    return (ServerMsg::Rejected, "bad_signature");
+                    return reject_signature(&error);
                 }
             };
             if verified.node_id() != peer {
@@ -367,7 +376,10 @@ fn process(
                     node = %peer, claimed = %verified.node_id(),
                     "register: record node_id does not match the connection identity"
                 );
-                return (ServerMsg::Rejected, "identity_mismatch");
+                return (
+                    ServerMsg::Rejected(RejectReason::IdentityMismatch),
+                    "identity_mismatch",
+                );
             }
             let copy = shared.mesh.get().map(|_| signed.clone());
             let outcome = lock(&shared.store).apply(signed, Instant::now(), &shared.cfg.protocol);
@@ -395,10 +407,19 @@ fn process(
                         "conflict_lost"
                     },
                 ),
-                ApplyOutcome::Stale => (ServerMsg::Rejected, "stale"),
+                ApplyOutcome::Stale => (ServerMsg::Rejected(RejectReason::Stale), "stale"),
                 ApplyOutcome::Rejected(error) => {
                     tracing::warn!(node = %peer, %error, "register: store refused record");
-                    (ServerMsg::Rejected, "refused")
+                    match error {
+                        ApplyError::Verification(error) => reject_signature(&error),
+                        ApplyError::SeqJump { .. } => {
+                            (ServerMsg::Rejected(RejectReason::Stale), "seq_jump")
+                        }
+                        ApplyError::TtlOverflow => (
+                            ServerMsg::Rejected(RejectReason::Unsupported),
+                            "ttl_overflow",
+                        ),
+                    }
                 }
             }
         }
@@ -421,7 +442,20 @@ fn process(
         ClientMsg::Connect(signed) => relay_connect(shared, peer, signed),
         ClientMsg::Accept(signed) => relay_accept(shared, peer, signed),
         // Handled before `process` is called.
-        ClientMsg::Subscribe => (ServerMsg::Rejected, "unexpected"),
+        ClientMsg::Subscribe => (ServerMsg::Rejected(RejectReason::Unsupported), "unexpected"),
+    }
+}
+
+fn reject_signature(error: &SignatureError) -> (ServerMsg, &'static str) {
+    match error {
+        SignatureError::IdentityMismatch => (
+            ServerMsg::Rejected(RejectReason::IdentityMismatch),
+            "identity_mismatch",
+        ),
+        _ => (
+            ServerMsg::Rejected(RejectReason::InvalidSignature),
+            "bad_signature",
+        ),
     }
 }
 
@@ -434,22 +468,41 @@ fn relay_connect(
         Ok(body) => body,
         Err(error) => {
             tracing::warn!(node = %peer, %error, "connect: bad signature");
-            return (ServerMsg::Rejected, "bad_signature");
+            return reject_signature(&error);
         }
     };
     if body.from != peer {
         tracing::warn!(node = %peer, claimed = %body.from, "connect: sender mismatch");
-        return (ServerMsg::Rejected, "identity_mismatch");
+        return (
+            ServerMsg::Rejected(RejectReason::IdentityMismatch),
+            "identity_mismatch",
+        );
     }
     // Signal, not the sender, supplies the lifetime; it is outside the node signature.
     signed.expires_secs = connect_ttl_secs(&shared.cfg.protocol);
-    let to = body.to;
-    push(
+    if !shared.cfg.endpoint.members().contains(&body.to) {
+        return (
+            ServerMsg::Rejected(RejectReason::Unauthorized),
+            "target_not_member",
+        );
+    }
+
+    // Keep the check, queue insertion, and update atomic across request streams.
+    let mut seqs = lock(&shared.connect_seqs);
+    if seqs.get(&peer).is_some_and(|&last| body.seq < last) {
+        return (ServerMsg::Rejected(RejectReason::Stale), "stale");
+    }
+    // Equal sequences can be retried. The receiving node checks the nonce.
+    let result = push(
         shared,
-        to,
+        body.to,
         ServerMsg::IncomingConnect(signed.clone()),
         SyncMsg::ForwardConnect(signed),
-    )
+    );
+    if result.0 == ServerMsg::Acknowledged {
+        seqs.insert(peer, body.seq);
+    }
+    result
 }
 
 /// Lifetime Signal stamps on a delivered Connect, in whole seconds (at least 1).
@@ -463,17 +516,25 @@ fn relay_accept(shared: &Shared, peer: NodeId, signed: SignedAccept) -> (ServerM
         Ok(body) => body,
         Err(error) => {
             tracing::warn!(node = %peer, %error, "accept: bad signature");
-            return (ServerMsg::Rejected, "bad_signature");
+            return reject_signature(&error);
         }
     };
     if body.from != peer {
         tracing::warn!(node = %peer, claimed = %body.from, "accept: sender mismatch");
-        return (ServerMsg::Rejected, "identity_mismatch");
+        return (
+            ServerMsg::Rejected(RejectReason::IdentityMismatch),
+            "identity_mismatch",
+        );
     }
-    let to = body.to;
+    if !shared.cfg.endpoint.members().contains(&body.to) {
+        return (
+            ServerMsg::Rejected(RejectReason::Unauthorized),
+            "target_not_member",
+        );
+    }
     push(
         shared,
-        to,
+        body.to,
         ServerMsg::IncomingAccept(signed.clone()),
         SyncMsg::ForwardAccept(signed),
     )
@@ -489,15 +550,27 @@ fn push(
 ) -> (ServerMsg, &'static str) {
     let local = lock(&shared.subscribers).get(to);
     let Some(tx) = local else {
-        return match shared.mesh.get() {
-            Some(mesh) if mesh.forward(&forward) > 0 => (ServerMsg::Acknowledged, "forwarded"),
-            _ => (ServerMsg::Rejected, "target_not_connected"),
+        let queued = shared
+            .mesh
+            .get()
+            .map_or(Err(RejectReason::NotSubscribed), |mesh| {
+                mesh.forward(&forward)
+            });
+        return match queued {
+            Ok(()) => (ServerMsg::Acknowledged, "forwarded"),
+            Err(reason) => (ServerMsg::Rejected(reason), "forward_refused"),
         };
     };
     match tx.try_send(msg) {
         Ok(()) => (ServerMsg::Acknowledged, "delivered"),
-        Err(mpsc::error::TrySendError::Full(_)) => (ServerMsg::Rejected, "target_queue_full"),
-        Err(mpsc::error::TrySendError::Closed(_)) => (ServerMsg::Rejected, "target_not_connected"),
+        Err(mpsc::error::TrySendError::Full(_)) => (
+            ServerMsg::Rejected(RejectReason::QueueFull),
+            "target_queue_full",
+        ),
+        Err(mpsc::error::TrySendError::Closed(_)) => (
+            ServerMsg::Rejected(RejectReason::NotSubscribed),
+            "target_not_connected",
+        ),
     }
 }
 

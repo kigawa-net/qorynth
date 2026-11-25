@@ -22,8 +22,8 @@ use std::{
 
 use bytes::BytesMut;
 use qorynth_proto::{
-    FrameError, NodeId, ProtocolConfig, ServerMsg, SignedRecord, SyncMsg, decode_frame,
-    encode_frame, verify_accept, verify_connect,
+    FrameError, NodeId, ProtocolConfig, RejectReason, ServerMsg, SignedRecord, SyncMsg,
+    decode_frame, encode_frame, verify_accept, verify_connect,
 };
 use qorynth_transport::{
     Alpn, AuthenticatedConnection, PeerEndpoint, RecvStream, SendStream, VarInt,
@@ -209,15 +209,21 @@ impl SyncMesh {
         self.inner.send_records(records, None);
     }
 
-    /// Relay a Connect/Accept to every Signal; returns how many links queued it. The
-    /// target Signal is unknown, so every one gets it and only the one holding the
-    /// target's subscription delivers it.
-    pub(crate) fn forward(&self, msg: &SyncMsg) -> usize {
+    /// Relay a Connect/Accept to every Signal. Success means at least one link queued it.
+    /// Only Signals holding the target subscription can deliver it.
+    pub(crate) fn forward(&self, msg: &SyncMsg) -> Result<(), RejectReason> {
         let links = lock(&self.inner.links);
-        links
-            .values()
-            .filter(|link| link.tx.try_send(msg.clone()).is_ok())
-            .count()
+        let mut result = Err(RejectReason::NotSubscribed);
+        for link in links.values() {
+            match link.tx.try_send(msg.clone()) {
+                Ok(()) => result = Ok(()),
+                Err(mpsc::error::TrySendError::Full(_)) if result.is_err() => {
+                    result = Err(RejectReason::QueueFull);
+                }
+                Err(_) => {}
+            }
+        }
+        result
     }
 
     /// Run an accepted sync connection until it ends.

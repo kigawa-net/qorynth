@@ -4,7 +4,8 @@
 //! on every heartbeat, and answers lookups from whichever Signals are reachable.
 
 use std::{
-    net::SocketAddr,
+    collections::{BTreeMap, BTreeSet},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -14,9 +15,10 @@ use std::{
 
 use bytes::BytesMut;
 use qorynth_proto::{
-    ClientMsg, FrameError, NodeId, PeerRecordBody, ProtocolConfig, RecordSigner, Role, ServerMsg,
-    SignatureError, SignedAccept, SignedConnect, SignedRecord, decode_frame, encode_frame,
-    sign_record, verify_accept, verify_connect, verify_record,
+    Candidate, CandidateKind, ClientMsg, FrameError, NodeId, PeerRecordBody, ProtocolConfig,
+    RecordSigner, RejectReason, Role, ServerMsg, SignatureError, SignedAccept, SignedConnect,
+    SignedRecord, decode_frame, encode_frame, sign_record, verify_accept, verify_connect,
+    verify_record,
 };
 use qorynth_transport::{Alpn, AuthenticatedConnection, PeerEndpoint, RecvStream, TransportError};
 use thiserror::Error;
@@ -26,6 +28,12 @@ use tokio::{
     time::timeout,
 };
 
+use crate::discovery::scope_of;
+
+pub(crate) const CORROBORATED_REFLEXIVE_PRIORITY: u16 = 100;
+const PROVISIONAL_REFLEXIVE_PRIORITY: u16 = 25;
+const HOST_PRIORITY: u16 = 50;
+
 const MIN_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 const MAX_FRAME: u32 = 64 * 1024;
@@ -34,7 +42,7 @@ const EVENT_QUEUE: usize = 256;
 /// The signer must be usable from background tasks.
 pub type SharedSigner = Arc<dyn RecordSigner + Send + Sync>;
 
-/// Source of strictly increasing record sequence numbers.
+/// Source of strictly increasing heartbeat sequence numbers.
 pub trait SeqSource: Send + Sync {
     fn next_seq(&self) -> u64;
 
@@ -91,8 +99,8 @@ pub enum SignalEvent {
 pub enum SignalError {
     #[error("no connected Signal")]
     NoSignal,
-    #[error("Signal rejected the request")]
-    Rejected,
+    #[error("Signal rejected the request ({0:?})")]
+    Rejected(RejectReason),
     #[error("unexpected reply from Signal")]
     UnexpectedReply,
     #[error("request timed out")]
@@ -146,9 +154,8 @@ impl SignalSet {
     /// Start connecting to every target. `endpoint` must have been configured with
     /// [`Alpn::Signal`] and must trust every target's ID as a member.
     ///
-    /// Each heartbeat signs one record (role `Node`, no candidates, `ttl = record_ttl`)
-    /// with a fresh sequence number and sends the same bytes to every Signal, so the
-    /// replicas agree on its content.
+    /// Each heartbeat signs one record with a fresh sequence number, host and observed
+    /// candidates, and `ttl = record_ttl`. Every Signal gets the same signed bytes.
     pub fn start(
         endpoint: PeerEndpoint,
         targets: Vec<SignalTarget>,
@@ -162,14 +169,6 @@ impl SignalSet {
         let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
         let mut tasks = JoinSet::new();
 
-        tasks.spawn(heartbeat(
-            record_tx,
-            signer,
-            seq,
-            local_id,
-            protocol.clone(),
-        ));
-
         let links: Vec<Arc<Link>> = targets
             .into_iter()
             .map(|target| {
@@ -180,6 +179,14 @@ impl SignalSet {
                 })
             })
             .collect();
+        tasks.spawn(heartbeat(
+            record_tx,
+            signer,
+            seq,
+            endpoint.clone(),
+            links.clone(),
+            protocol,
+        ));
         for link in &links {
             tasks.spawn(run_link(
                 link.clone(),
@@ -214,10 +221,7 @@ impl SignalSet {
 
     /// The address each Signal last observed for this node.
     pub fn observed_addrs(&self) -> Vec<(NodeId, SocketAddr)> {
-        self.links
-            .iter()
-            .filter_map(|link| (*lock(&link.observed)).map(|addr| (link.target.node_id, addr)))
-            .collect()
+        observed_addrs(&self.links).collect()
     }
 
     /// Ask every connected Signal concurrently and keep the record with the highest
@@ -257,7 +261,7 @@ impl SignalSet {
     }
 
     /// Submit a Connect to the first Signal that accepts it; returns that Signal's ID.
-    /// Signal delivers it only if the target is subscribed to that same Signal.
+    /// Acceptance means the request was queued locally or for forwarding.
     pub async fn send_connect(&self, connect: SignedConnect) -> Result<NodeId, SignalError> {
         self.relay(ClientMsg::Connect(connect)).await
     }
@@ -275,7 +279,7 @@ impl SignalSet {
             };
             match request(&conn, &msg, self.request_timeout).await {
                 Ok(ServerMsg::Acknowledged) => return Ok(link.target.node_id),
-                Ok(ServerMsg::Rejected) => last = SignalError::Rejected,
+                Ok(ServerMsg::Rejected(reason)) => last = SignalError::Rejected(reason),
                 Ok(_) => last = SignalError::UnexpectedReply,
                 Err(error) => last = error,
             }
@@ -293,13 +297,83 @@ impl SignalSet {
     }
 }
 
+fn observed_addrs(links: &[Arc<Link>]) -> impl Iterator<Item = (NodeId, SocketAddr)> + '_ {
+    links
+        .iter()
+        .filter_map(|link| (*lock(&link.observed)).map(|addr| (link.target.node_id, addr)))
+}
+
+fn host_addr(local: SocketAddr, targets: impl Iterator<Item = SocketAddr>) -> Option<SocketAddr> {
+    if !local.ip().is_unspecified() {
+        return Some(local);
+    }
+
+    // A UDP connect selects a source address without sending a packet. Keep the
+    // endpoint's port. Also try the default route when all Signals are on loopback.
+    let default_route = if local.is_ipv4() {
+        SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 9))
+    } else {
+        SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 9))
+    };
+    let socket = UdpSocket::bind(SocketAddr::new(local.ip(), 0)).ok()?;
+    targets.chain([default_route]).find_map(|target| {
+        if local.is_ipv4() && target.is_ipv6() {
+            return None;
+        }
+        socket.connect(target).ok()?;
+        let mut addr = socket.local_addr().ok()?;
+        let ip = addr.ip().to_canonical();
+        if ip.is_unspecified() || ip.is_loopback() {
+            return None;
+        }
+        addr.set_port(local.port());
+        Some(addr)
+    })
+}
+
+fn heartbeat_candidates(
+    host: Option<SocketAddr>,
+    observations: impl Iterator<Item = (NodeId, SocketAddr)>,
+) -> Vec<Candidate> {
+    let mut candidates = Vec::new();
+    if let Some(addr) = host {
+        candidates.push(Candidate {
+            kind: CandidateKind::Host,
+            scope: scope_of(addr.ip()),
+            addr,
+            priority: HOST_PRIORITY,
+            observed_by: None,
+        });
+    }
+    let mut observers_by_addr = BTreeMap::<_, BTreeSet<_>>::new();
+    for (signal, addr) in observations {
+        observers_by_addr.entry(addr).or_default().insert(signal);
+    }
+    for (addr, observers) in observers_by_addr {
+        candidates.push(Candidate {
+            kind: CandidateKind::Reflexive,
+            scope: scope_of(addr.ip()),
+            addr,
+            priority: if observers.len() >= 2 {
+                CORROBORATED_REFLEXIVE_PRIORITY
+            } else {
+                PROVISIONAL_REFLEXIVE_PRIORITY
+            },
+            observed_by: observers.first().copied(),
+        });
+    }
+    candidates
+}
+
 async fn heartbeat(
     record_tx: watch::Sender<Option<SignedRecord>>,
     signer: SharedSigner,
     seq: Arc<dyn SeqSource>,
-    local_id: NodeId,
+    endpoint: PeerEndpoint,
+    links: Vec<Arc<Link>>,
     protocol: ProtocolConfig,
 ) {
+    let local_id = endpoint.local_peer_id();
     let period = protocol.heartbeat_interval.max(Duration::from_millis(10));
     let ttl_secs = u32::try_from(protocol.record_ttl.as_secs()).unwrap_or(u32::MAX);
     let mut ticker = tokio::time::interval(period);
@@ -308,11 +382,15 @@ async fn heartbeat(
         let Some(next) = seq.try_next_seq() else {
             continue;
         };
+        let host = endpoint
+            .local_addr()
+            .ok()
+            .and_then(|local| host_addr(local, links.iter().map(|link| link.target.addr)));
         let body = PeerRecordBody {
             node_id: local_id,
             role: Role::Node,
             seq: next,
-            candidates: Vec::new(),
+            candidates: heartbeat_candidates(host, observed_addrs(&links)),
             ttl_secs,
             tombstone: false,
         };
@@ -354,6 +432,7 @@ async fn run_link(
                     request_timeout,
                 )
                 .await;
+                *lock(&link.observed) = None;
                 *lock(&link.conn) = None;
                 match result {
                     Ok(()) => tracing::info!(%signal, "Signal session ended"),
@@ -380,45 +459,41 @@ async fn session(
     request_timeout: Duration,
 ) -> Result<(), SignalError> {
     // The subscription stream stays open; the reader ends when the connection dies.
-    let mut reader = tokio::spawn(subscription(
+    let mut reader = JoinSet::new();
+    reader.spawn(subscription(
         conn.clone(),
         events_tx.clone(),
         local_id,
         request_timeout,
     ));
-    let result = async {
-        let mut current = record_rx.borrow_and_update().clone();
-        loop {
-            if let Some(record) = current.take() {
-                match request(conn, &ClientMsg::Register(record), request_timeout).await? {
-                    ServerMsg::Registered => {}
-                    other => tracing::warn!(reply = ?other, "Register was not accepted"),
-                }
-                if let ServerMsg::Observed(addr) =
-                    request(conn, &ClientMsg::Observe, request_timeout).await?
-                {
-                    *lock(&link.observed) = Some(addr);
-                }
+    let mut current = record_rx.borrow_and_update().clone();
+    loop {
+        if let Some(record) = current.take() {
+            match request(conn, &ClientMsg::Register(record), request_timeout).await? {
+                ServerMsg::Registered | ServerMsg::Rejected(_) => {}
+                other => tracing::warn!(reply = ?other, "Register was not accepted"),
             }
-            tokio::select! {
-                changed = record_rx.changed() => {
-                    if changed.is_err() {
-                        return Ok(());
-                    }
-                    current = record_rx.borrow_and_update().clone();
+            if let ServerMsg::Observed(addr) =
+                request(conn, &ClientMsg::Observe, request_timeout).await?
+            {
+                *lock(&link.observed) = Some(addr);
+            }
+        }
+        tokio::select! {
+            changed = record_rx.changed() => {
+                if changed.is_err() {
+                    return Ok(());
                 }
-                ended = &mut reader => {
-                    return match ended {
-                        Ok(result) => result,
-                        Err(_) => Ok(()),
-                    };
-                }
+                current = record_rx.borrow_and_update().clone();
+            }
+            ended = reader.join_next() => {
+                return match ended {
+                    Some(Ok(result)) => result,
+                    _ => Ok(()),
+                };
             }
         }
     }
-    .await;
-    reader.abort();
-    result
 }
 
 async fn subscription(
@@ -434,6 +509,7 @@ async fn subscription(
     let mut buf = BytesMut::new();
     match timeout(request_timeout, read_frame(&mut recv, &mut buf)).await {
         Ok(Ok(ServerMsg::Acknowledged)) => {}
+        Ok(Ok(ServerMsg::Rejected(reason))) => return Err(SignalError::Rejected(reason)),
         Ok(Ok(_)) => return Err(SignalError::UnexpectedReply),
         Ok(Err(error)) => return Err(error),
         Err(_) => return Err(SignalError::Timeout),
@@ -478,9 +554,13 @@ async fn request(
         send.finish().map_err(stream_err)?;
         read_frame(&mut recv, &mut BytesMut::new()).await
     };
-    timeout(limit, exchange)
+    let reply = timeout(limit, exchange)
         .await
-        .map_err(|_| SignalError::Timeout)?
+        .map_err(|_| SignalError::Timeout)??;
+    if let ServerMsg::Rejected(reason) = &reply {
+        tracing::warn!(signal = %conn.peer_id(), ?reason, "Signal rejected request");
+    }
+    Ok(reply)
 }
 
 async fn read_frame(recv: &mut RecvStream, buf: &mut BytesMut) -> Result<ServerMsg, SignalError> {
@@ -498,5 +578,24 @@ async fn read_frame(recv: &mut RecvStream, buf: &mut BytesMut) -> Result<ServerM
                 )));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heartbeat_candidate_priority_requires_two_distinct_observers() {
+        let addr = "203.0.113.1:4000".parse().unwrap();
+        let first = NodeId::from_bytes([1; 32]);
+        let second = NodeId::from_bytes([2; 32]);
+        let provisional = heartbeat_candidates(None, [(first, addr), (first, addr)].into_iter());
+        let corroborated = heartbeat_candidates(None, [(second, addr), (first, addr)].into_iter());
+        assert_eq!(provisional.len(), 1);
+        assert_eq!(provisional[0].observed_by, Some(first));
+        assert_eq!(corroborated.len(), 1);
+        assert_eq!(corroborated[0].observed_by, Some(first));
+        assert!(corroborated[0].priority > provisional[0].priority);
     }
 }

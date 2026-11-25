@@ -211,6 +211,7 @@ struct Inner {
     permits: Arc<Semaphore>,
     nonces: Mutex<NonceCache>,
     pending: Mutex<HashMap<[u8; 16], PendingAccept>>,
+    connect_submission: AsyncMutex<()>,
     active_out: Mutex<HashSet<NodeId>>,
     waiters: Mutex<HashMap<NodeId, Waiter>>,
     next_token: AtomicU64,
@@ -284,6 +285,7 @@ impl Puncher {
             probe_tx,
             nonces: Mutex::new(NonceCache::default()),
             pending: Mutex::new(HashMap::new()),
+            connect_submission: AsyncMutex::new(()),
             active_out: Mutex::new(HashSet::new()),
             waiters: Mutex::new(HashMap::new()),
             next_token: AtomicU64::new(1),
@@ -524,6 +526,9 @@ impl Inner {
             inner: self.clone(),
             nonce,
         };
+        let candidates = self.local_candidates().await;
+        // Submit Connects in sequence order even when punching to different peers.
+        let submission = self.connect_submission.lock().await;
         let seq = self
             .state
             .next_seq()
@@ -533,11 +538,13 @@ impl Inner {
             to: peer,
             nonce,
             seq,
-            candidates: self.local_candidates().await,
+            candidates,
         };
         let signed = sign_connect(&body, &*self.signer)
             .map_err(|e| PunchError::new(peer, PunchFailure::Setup, e.to_string()))?;
-        if let Err(error) = self.signals.send_connect(signed).await {
+        let result = self.signals.send_connect(signed).await;
+        drop(submission);
+        if let Err(error) = result {
             let kind = if matches!(direct.kind, PunchFailure::DirectFailed) {
                 PunchFailure::DirectFailed
             } else {

@@ -12,7 +12,7 @@ use qorynth_transport::PeerEndpoint;
 
 use crate::{
     candidates::{CandidateSource, ScoredCandidate},
-    signal_client::{FoundRecord, SignalSet},
+    signal_client::{CORROBORATED_REFLEXIVE_PRIORITY, FoundRecord, SignalSet},
 };
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -33,7 +33,7 @@ pub trait Discovery: Send + Sync {
 
 /// Classify an address for a [`Candidate`] scope.
 pub fn scope_of(addr: IpAddr) -> CandidateScope {
-    match addr {
+    match addr.to_canonical() {
         IpAddr::V4(ip) if ip.is_loopback() => CandidateScope::Loopback,
         IpAddr::V4(ip) if ip.is_link_local() => CandidateScope::LinkLocal,
         IpAddr::V4(ip) if ip.is_private() => CandidateScope::Lan,
@@ -101,8 +101,9 @@ impl RecordLookup for SignalSet {
 /// Candidates published in the peer's Signal record.
 ///
 /// Reflexive candidates carry `observed_by`, the Signal that saw the address. An address
-/// reported by two or more distinct Signals is corroborated and gets high confidence;
-/// one seen by a single Signal is kept as provisional (D10). Differing addresses from
+/// reported by two or more distinct Signals is corroborated and gets high confidence.
+/// Heartbeats encode that agreement in the priority of one entry per address. An
+/// address seen by a single Signal is kept as provisional (D10). Differing addresses from
 /// different Signals stay separate provisional candidates. Signaling is untrusted: the
 /// result only orders attempts and the peer is still authenticated by mTLS.
 pub struct SignalDiscovery<L: RecordLookup = SignalSet> {
@@ -158,6 +159,9 @@ pub fn score_record(body: &PeerRecordBody) -> Vec<ScoredCandidate> {
                 candidate.observed_by = first;
                 let confidence = match candidate.kind {
                     CandidateKind::Reflexive => match observers.len() {
+                        1 if candidate.priority == CORROBORATED_REFLEXIVE_PRIORITY => {
+                            CONFIDENCE_CORROBORATED
+                        }
                         0 => CONFIDENCE_UNOBSERVED,
                         1 => CONFIDENCE_SINGLE_OBSERVER,
                         _ => CONFIDENCE_CORROBORATED,

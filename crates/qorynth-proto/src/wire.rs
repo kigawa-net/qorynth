@@ -60,7 +60,7 @@ pub enum ServerMsg {
     Record(Option<SignedRecord>),
     Observed(#[serde(with = "socket_addr")] SocketAddr),
     Acknowledged,
-    Rejected,
+    Rejected(RejectReason),
     IncomingConnect(SignedConnect),
     IncomingAccept(SignedAccept),
 }
@@ -78,6 +78,19 @@ pub enum SyncMsg {
     ForwardConnect(SignedConnect),
     /// An Accept relayed between Signals; see `ForwardConnect`.
     ForwardAccept(SignedAccept),
+}
+
+/// Reason carried by a `ServerMsg::Rejected` response.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum RejectReason {
+    RateLimited,
+    Unauthorized,
+    IdentityMismatch,
+    Stale,
+    InvalidSignature,
+    NotSubscribed,
+    QueueFull,
+    Unsupported,
 }
 
 // Serde's binary SocketAddrV6 encoding omits flowinfo and the link-local scope ID.

@@ -8,14 +8,15 @@ use std::{
 };
 
 use bytes::BytesMut;
+use qorynth_node::discovery::{CONFIDENCE_CORROBORATED, Discovery, SignalDiscovery};
 use qorynth_node::signal_client::{
     AtomicSeq, SeqSource, SharedSigner, SignalError, SignalEvent, SignalSet, SignalTarget,
 };
 use qorynth_node::state_store::{FileStateStore, StateStore, StoreSeq};
 use qorynth_proto::{
     AcceptBody, Candidate, CandidateKind, CandidateScope, ClientMsg, ConnectBody, NodeId,
-    PeerRecordBody, ProtocolConfig, RingSigner, Role, ServerMsg, SignedRecord, decode_frame,
-    encode_frame, sign_accept, sign_connect, sign_record, verify_record,
+    PeerRecordBody, ProtocolConfig, RejectReason, RingSigner, Role, ServerMsg, SignedRecord,
+    decode_frame, encode_frame, sign_accept, sign_connect, sign_record, verify_record,
 };
 use qorynth_signal::{RateLimitConfig, SignalConfig, SignalServer};
 use qorynth_transport::{
@@ -345,6 +346,62 @@ async fn three_nodes_register_lookup_and_survive_a_signal_loss() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn heartbeat_publishes_candidates_to_all_three_signals() {
+    let cluster = Cluster::start(RateLimitConfig::default()).await;
+    let node = cluster.node_set(0);
+    let observer = Arc::new(cluster.node_set(1));
+    let id = cluster.nodes[0].id;
+    let raws = cluster.mallory_conns().await;
+
+    eventually(
+        "same signed heartbeat with observed addresses on all Signals",
+        || async {
+            if node.observed_addrs().len() != 3 {
+                return false;
+            }
+            let mut records = Vec::new();
+            for raw in &raws {
+                let Some(record) = raw.lookup(id).await else {
+                    return false;
+                };
+                records.push(record);
+            }
+            if !records.windows(2).all(|pair| pair[0] == pair[1]) {
+                return false;
+            }
+            let body = verify_record(&records[0]).unwrap();
+            let [host, reflexive] = body.candidates.as_slice() else {
+                return false;
+            };
+            assert_eq!(host.kind, CandidateKind::Host);
+            assert_eq!(host.scope, CandidateScope::Loopback);
+            assert_eq!(host.observed_by, None);
+            assert_eq!(reflexive.kind, CandidateKind::Reflexive);
+            assert_eq!(reflexive.addr, host.addr);
+            assert_eq!(u64::from(body.ttl_secs), protocol().record_ttl.as_secs());
+            assert!(node.observed_addrs().iter().any(|&(signal, addr)| {
+                Some(signal) == reflexive.observed_by && addr == reflexive.addr
+            }));
+            reflexive.priority > host.priority
+        },
+    )
+    .await;
+
+    let discovery = SignalDiscovery::new(observer.clone());
+    eventually(
+        "corroborated candidate visible through SignalDiscovery",
+        || async {
+            discovery.candidates(id).await.iter().any(|c| {
+                c.candidate.kind == CandidateKind::Reflexive
+                    && c.confidence == CONFIDENCE_CORROBORATED
+            })
+        },
+    )
+    .await;
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn forged_and_impersonating_registers_are_rejected() {
     let cluster = Cluster::start(RateLimitConfig::default()).await;
     let victim = cluster.node_set(0);
@@ -369,19 +426,19 @@ async fn forged_and_impersonating_registers_are_rejected() {
     };
     assert_eq!(
         raws[0].rpc(&ClientMsg::Register(genuine.clone())).await,
-        ServerMsg::Rejected
+        ServerMsg::Rejected(RejectReason::IdentityMismatch)
     );
     // 2. A tampered body under the victim's signature.
     assert_eq!(
         raws[0].rpc(&ClientMsg::Register(replay)).await,
-        ServerMsg::Rejected
+        ServerMsg::Rejected(RejectReason::InvalidSignature)
     );
     // 3. A well-formed record by a key that is not a cluster member.
     let outsider = Party::new(&cluster.ca);
     let signed = record(&outsider, 1, vec![]);
     assert_eq!(
         raws[0].rpc(&ClientMsg::Register(signed)).await,
-        ServerMsg::Rejected
+        ServerMsg::Rejected(RejectReason::IdentityMismatch)
     );
     assert!(raws[0].lookup(outsider.id).await.is_none());
     // 4. A mallory record whose body is swapped for the victim's identity.
@@ -396,14 +453,21 @@ async fn forged_and_impersonating_registers_are_rejected() {
     });
     assert_eq!(
         raws[0].rpc(&ClientMsg::Register(forged)).await,
-        ServerMsg::Rejected
+        ServerMsg::Rejected(RejectReason::InvalidSignature)
     );
 
-    // None of that reached the store: the victim's record is still its own and below any
-    // forged sequence.
+    // None of that changed the victim's published host candidate.
     let now = raws[0].lookup(victim_id).await.unwrap();
     assert_eq!(verify_record(&now).unwrap().node_id, victim_id);
-    assert!(verify_record(&now).unwrap().candidates.is_empty());
+    let host = |record: &SignedRecord| {
+        verify_record(record)
+            .unwrap()
+            .candidates
+            .into_iter()
+            .find(|c| c.kind == CandidateKind::Host)
+            .unwrap()
+    };
+    assert_eq!(host(&now), host(&genuine));
 
     victim.shutdown().await;
 }
@@ -491,7 +555,7 @@ async fn connect_and_accept_are_relayed_to_subscribed_nodes() {
     let event = timeout(STEP, events_a.recv()).await.unwrap().unwrap();
     assert_eq!(event, SignalEvent::Accept(accept));
 
-    // A Connect for a node that is not subscribed anywhere is rejected.
+    // A non-member is unauthorized even when it has a valid certificate from the CA.
     let stranger = Party::new(&cluster.ca);
     let to_stranger = sign_connect(
         &ConnectBody {
@@ -506,14 +570,28 @@ async fn connect_and_accept_are_relayed_to_subscribed_nodes() {
     .unwrap();
     assert!(matches!(
         set_a.send_connect(to_stranger.clone()).await,
-        Err(SignalError::Rejected)
+        Err(SignalError::Rejected(RejectReason::Unauthorized))
+    ));
+    let accept_to_stranger = sign_accept(
+        &AcceptBody {
+            from: a.id,
+            to: stranger.id,
+            in_reply_to: connect_body.nonce,
+            candidates: vec![],
+        },
+        &*a.signer,
+    )
+    .unwrap();
+    assert!(matches!(
+        set_a.send_accept(accept_to_stranger).await,
+        Err(SignalError::Rejected(RejectReason::Unauthorized))
     ));
 
     // A sender cannot relay someone else's signed Connect over its own connection.
     let raws = cluster.mallory_conns().await;
     assert_eq!(
         raws[0].rpc(&ClientMsg::Connect(connect.clone())).await,
-        ServerMsg::Rejected
+        ServerMsg::Rejected(RejectReason::IdentityMismatch)
     );
 
     // After B disconnects its subscription is cleaned up and delivery is refused.
@@ -521,7 +599,7 @@ async fn connect_and_accept_are_relayed_to_subscribed_nodes() {
     eventually("delivery to disconnected node refused", || async {
         matches!(
             set_a.send_connect(connect.clone()).await,
-            Err(SignalError::Rejected)
+            Err(SignalError::Rejected(RejectReason::NotSubscribed))
         )
     })
     .await;
@@ -529,7 +607,61 @@ async fn connect_and_accept_are_relayed_to_subscribed_nodes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connect_sequence_rejects_rollback_and_allows_retries() {
+    let cluster = Cluster::start(RateLimitConfig::default()).await;
+    let target = cluster.node_set(0);
+    let mut events = target.events().unwrap();
+    let raws = cluster.mallory_conns().await;
+    let connect = |to, seq| {
+        ClientMsg::Connect(
+            sign_connect(
+                &ConnectBody {
+                    from: cluster.mallory.id,
+                    to,
+                    nonce: [seq as u8; 16],
+                    seq,
+                    candidates: vec![],
+                },
+                &*cluster.mallory.signer,
+            )
+            .unwrap(),
+        )
+    };
+    let to = cluster.nodes[0].id;
+    let raw = &raws[0];
+    let first = connect(to, 5);
+    eventually("target subscribed", || async {
+        raw.rpc(&first).await == ServerMsg::Acknowledged
+    })
+    .await;
+    assert_eq!(
+        raw.rpc(&connect(to, 4)).await,
+        ServerMsg::Rejected(RejectReason::Stale)
+    );
+    assert_eq!(raw.rpc(&first).await, ServerMsg::Acknowledged);
+    assert_eq!(
+        raw.rpc(&connect(cluster.nodes[1].id, 100)).await,
+        ServerMsg::Rejected(RejectReason::NotSubscribed)
+    );
+    assert_eq!(raw.rpc(&connect(to, 6)).await, ServerMsg::Acknowledged);
+    for expected_seq in [5, 5, 6] {
+        let Some(SignalEvent::Connect(signed)) = timeout(STEP, events.recv()).await.unwrap() else {
+            panic!("expected Connect");
+        };
+        assert_eq!(
+            qorynth_proto::verify_connect(&signed).unwrap().seq,
+            expected_seq
+        );
+    }
+    target.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn requests_over_the_rate_limit_are_rejected_but_the_connection_survives() {
+    let defaults = RateLimitConfig::default();
+    assert_eq!(defaults.max_requests, 50);
+    assert_eq!(defaults.window, Duration::from_secs(10));
+
     let cluster = Cluster::start(RateLimitConfig {
         max_requests: 5,
         window: Duration::from_secs(3600),
@@ -543,7 +675,10 @@ async fn requests_over_the_rate_limit_are_rejected_but_the_connection_survives()
         ));
     }
     for _ in 0..3 {
-        assert_eq!(raws[0].rpc(&ClientMsg::Observe).await, ServerMsg::Rejected);
+        assert_eq!(
+            raws[0].rpc(&ClientMsg::Observe).await,
+            ServerMsg::Rejected(RejectReason::RateLimited)
+        );
     }
     // Another Signal keeps its own budget.
     assert!(matches!(

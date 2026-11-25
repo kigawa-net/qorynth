@@ -74,12 +74,12 @@ postcard では、enum は宣言順の添字（0 から）で符号化される�
 
 | # | バリアント | 内容 | 成功時の応答 | Signal の処理 |
 |---|---|---|---|---|
-| 0 | `Register(SignedRecord)` | 自分のレコードを登録・更新する | `Registered` | 署名と SPKI → `node_id` の一致を検証し、さらに**レコードの `node_id` が接続の NodeId と一致**することを要求（不一致は `Rejected`）。`seq` 規則・TTL でストアへ適用（§8.1） |
+| 0 | `Register(SignedRecord)` | 自分のレコードを登録・更新する | `Registered` | 署名と SPKI → `node_id` の一致を検証し、さらに**レコードの `node_id` が接続の NodeId と一致**することを要求（不一致は `Rejected(IdentityMismatch)`）。`seq` 規則・TTL でストアへ適用（§8.1） |
 | 1 | `Lookup(NodeId)` | 指定ノードのレコードを引く | `Record(Option<SignedRecord>)` | 有効期限内の通常レコードのみ返す。トゥームストーン・期限切れ・未登録は `None`。応答は検証済みである必要はなく、**ノード側が署名と `node_id` を検証する** |
-| 2 | `Connect(SignedConnect)` | 相手ノードへの接続要求を中継させる | `Acknowledged` | 署名と、`from` が接続の NodeId と一致することを検証。`expires_secs` に `connect_ttl`（30 秒）を上書きし、宛先ノードが購読中なら `IncomingConnect` を push、いなければ他 Signal へ転送（§8.2） |
-| 3 | `Accept(SignedAccept)` | Connect への応答を中継させる | `Acknowledged` | `Connect` と同様。`IncomingAccept` を push、または転送 |
+| 2 | `Connect(SignedConnect)` | 相手ノードへの接続要求を中継させる | `Acknowledged` | 署名、`from` と接続の NodeId の一致、`to` のメンバーシップ、送信者ごとの `seq` を検証。`expires_secs` に `connect_ttl`（30 秒）を上書きし、宛先ノードが購読中なら `IncomingConnect` を push、いなければ他 Signal へ転送（§8.2） |
+| 3 | `Accept(SignedAccept)` | Connect への応答を中継させる | `Acknowledged` | 署名、`from` と接続の NodeId の一致、`to` のメンバーシップを検証。`IncomingAccept` を push、または転送 |
 | 4 | `Observe` | この接続の送信元アドレスを教えてもらう | `Observed(SocketAddr)` | 接続の現在のリモートアドレスを返す。ノードはこれを reflexive 候補にする |
-| 5 | `Subscribe` | この接続のストリームを push 用にする | `Acknowledged`、続けて push | ノードごとに購読は 1 つ。新しい購読が古い購読を置き換える。push キューは 64（溢れた配信は送信元に `Rejected`） |
+| 5 | `Subscribe` | この接続のストリームを push 用にする | `Acknowledged`、続けて push | ノードごとに購読は 1 つ。新しい購読が古い購読を置き換える。push キューは 64（満杯なら送信元に `Rejected(QueueFull)`） |
 
 ### 4.3 `ServerMsg`（Signal → node）
 
@@ -89,9 +89,22 @@ postcard では、enum は宣言順の添字（0 から）で符号化される�
 | 1 | `Record(Option<SignedRecord>)` | `Lookup` の結果 |
 | 2 | `Observed(SocketAddr)` | `Observe` の結果 |
 | 3 | `Acknowledged` | `Subscribe` の成立、または `Connect` / `Accept` を配信（または転送）に回した |
-| 4 | `Rejected` | 拒否。**理由は応答に含まれない**（Signal のログに残る）。署名・ID の不一致、`seq` が古い、`seq` の跳躍上限超過、レート制限、宛先が未接続、宛先キュー満杯など |
+| 4 | `Rejected(RejectReason)` | 拒否。ノードは受け取った理由をログに記録する |
 | 5 | `IncomingConnect(SignedConnect)` | 購読ストリームへの push。自分宛の Connect。`expires_secs` は Signal が付けた相対寿命 |
 | 6 | `IncomingAccept(SignedAccept)` | 購読ストリームへの push。自分宛の Accept |
+
+| # | `RejectReason` | 条件 |
+|---|---|---|
+| 0 | `RateLimited` | 要求のレート制限を超過 |
+| 1 | `Unauthorized` | Connect / Accept の宛先がメンバーシップに含まれていない |
+| 2 | `IdentityMismatch` | 署名者の ID と本文の送信者、または本文の送信者と mTLS 接続の ID が不一致 |
+| 3 | `Stale` | レコードまたは Connect の `seq` が古いか、レコードの `seq` が跳躍上限を超過 |
+| 4 | `InvalidSignature` | 署名、SPKI、または署名済み本文が無効 |
+| 5 | `NotSubscribed` | 宛先のローカル購読が終了したか、ローカル購読も利用可能な同期リンクもない |
+| 6 | `QueueFull` | ローカルの push キュー、または利用可能な同期リンクの転送キューが満杯 |
+| 7 | `Unsupported` | 処理できない要求（表現可能な範囲を超えるレコード期限など） |
+
+`Rejected` のバリアント番号は 4 のまま。後続に理由の番号が必要なので、理由を持たない旧形式とは互換性がない。
 
 `IncomingConnect` / `IncomingAccept` は購読ストリーム以外には現れない。ノードは受け取った push の署名と宛先（`to` が自分）を検証し、満たさないものを捨てる。
 
@@ -116,7 +129,7 @@ postcard では、enum は宣言順の添字（0 から）で符号化される�
 | 送信者の束縛 | 検証後に `body` をデコードし、**`NodeId::from_spki(spki)` が本文の送信者（レコードは `node_id`、Connect / Accept は `from`）と一致**することを確認する。署名者の SPKI だけでは、他人の ID を名乗れない |
 | 署名器 | `RecordSigner`（`spki_der()` と `sign()`）。フェーズ1 は ring のソフトウェア実装（`RingSigner`）。TPM 署名器の統合はフェーズ2 |
 | 署名の対象外 | `SignedConnect::expires_secs`。Signal が mTLS で保護された配信経路で付ける相対寿命であり、ノードの署名ではない。ノードは自分で上限を適用する（§6） |
-| `seq` | レコードの `seq` は署名対象で、Signal が LWW に使う。`ConnectBody::seq` も署名されるが、フェーズ1 の Signal・ノードは**検証に使っていない**（リプレイ防止は nonce と期限で行う） |
+| `seq` | レコードの `seq` は署名対象で、Signal が LWW に使う。`ConnectBody::seq` も署名対象で、Signal が送信者ごとの巻き戻し防止に使う（§6.2） |
 
 ## 6. 再送・期限・nonce・レート制限
 
@@ -124,17 +137,20 @@ postcard では、enum は宣言順の添字（0 から）で符号化される�
 
 | 項目 | 既定 | 内容 |
 |---|---|---|
-| ハートビート | 20 秒 | ノードは新しい `seq`（永続カウンタ）でレコードに署名し、**全 Signal に同じバイト列**を `Register` する。続けて `Observe` で観測アドレスを更新する。`seq` を永続化できないとその周期は送らない |
+| ハートビート | 20 秒 | ノードは新しい `seq`（永続カウンタ）、host 候補、直近の観測による reflexive 候補、`record_ttl`（秒）を含むレコードに署名し、**全 Signal に同じバイト列**を `Register` する。続けて `Observe` で次の周期に使う観測アドレスを更新する。`seq` を永続化できないとその周期は送らない |
 | レコード TTL | 60 秒 | レコードの寿命は **Signal が受信した時刻**から `min(ttl_secs, 60 秒)`。署名つきの発行時刻は使わない |
 | トゥームストーン | TTL × 5（300 秒） | `ttl_secs` に関係なく保持する。古いレコードの再送による復活を防ぐ |
 | 同一レコードの再登録 | — | 同じ `seq` と同じ本文は `Duplicate` で、TTL は延長されない（再送で寿命を延ばせない） |
-| `seq` の跳躍上限 | 100000 | 現行 `seq` からこれを超えて増える通常レコードは `Rejected`。トゥームストーンは除く |
+| `seq` の跳躍上限 | 100000 | 現行 `seq` からこれを超えて増える通常レコードは `Rejected(Stale)`。トゥームストーンは除く |
+
+host 候補はエンドポイントのバインド先を使う。ワイルドカードでバインドした場合は、Signal または既定経路への経路選択で得た非ループバックの送信元 IP と、エンドポイントのポートを使う。非ループバックの送信元 IP を取得できない周期は host 候補を省く。プライベート IP は `Lan` とする。reflexive 候補はアドレスごとに 1 件にまとめ、`observed_by` に観測した Signal のうち最小の NodeId を載せる。異なる 2 台以上の観測が一致した場合の優先度は 100、1 台のみの場合は暫定の 25、host は 50。host と reflexive は同じアドレスでもそれぞれ掲載する。
 
 ### 6.2 Connect / Accept の期限と nonce
 
 | 項目 | 既定 | 内容 |
 |---|---|---|
 | Connect の寿命 | 30 秒（`connect_ttl`） | Signal が配信時に `expires_secs` へ書く。受信ノードは `min(expires_secs, connect_ttl)` を受信時刻に足して期限とする。`expires_secs` が 0 のものは期限切れとして拒否 |
+| Connect の `seq` | ノードの `StateStore` から採番 | 各 Signal は送信元ノードごとに、キュー投入に成功した最後の値をメモリに保持する。それより小さい値は `Rejected(Stale)`。同じ値は再送でき、受信ノードが nonce を確認する。最後の値は Signal 間で同期せず、Signal の再起動で消える |
 | nonce | 16 バイト乱数 | 要求ノードが Connect ごとに生成する。**受信ノード**が `(送信者, nonce)` を期限まで記憶し、重複を拒否する（重複は元の期限を延ばさない）。Signal は nonce を記録しない |
 | 受信ノードの検査順 | — | ① 署名と SPKI ↔ `from` の一致 ② `to` が自分 ③ `from` が自分でなく、メンバーであること ④ nonce（未使用・期限内）。**すべて通るまでは Accept もプローブも送らない**。nonce は他の検査を通った場合にだけ記録する |
 | Accept の対応付け | — | 要求ノードは送った Connect の nonce を「応答待ち」として保持する。`in_reply_to` が一致し、`from` が相手と一致し、`to` が自分で、`from` がメンバーである Accept だけを受け付け、一致した時点で「応答待ち」を消す（同じ Accept の再送は捨てられる）。応答待ちの上限は Connect の寿命（30 秒） |
@@ -146,7 +162,7 @@ postcard では、enum は宣言順の添字（0 から）で符号化される�
 |---|---|
 | 方式 | ノード（接続の NodeId）ごとのトークンバケット。既定は **10 秒あたり 50 要求**（バースト 50、補充は 5 要求/秒） |
 | 適用箇所 | 要求フレームを受け取った後、処理の前。`Register`・`Lookup`・`Connect`・`Accept`・`Observe`・`Subscribe` のすべてに適用 |
-| 超過時 | `Rejected` を返してストリームを閉じる。接続は維持される |
+| 超過時 | `Rejected(RateLimited)` を返してストリームを閉じる。接続は維持される |
 | 範囲 | Signal ごとに独立（レプリカ間で共有しない）。満杯に戻ったバケットは接続切断時に破棄する |
 | その他の上限 | 要求フレーム 64 KiB、要求の受信猶予 10 秒、同時双方向ストリーム 16 本、push キュー 64 |
 
@@ -175,11 +191,11 @@ I                      S1                      R
 │ 1. 直接ダイヤル（既知アドレス）を試す。成功すれば以降は不要（Signal を使わない）
 │ 2. Connect を署名（from=I, to=R, nonce=N, seq, candidates=[I の候補]）
 │── [bidi] Connect ──►│
-│                     │ 署名・from==I を検証。expires_secs=30 を付ける
+│                     │ 署名・from==I・宛先メンバーシップ・seq を検証。expires_secs=30 を付ける
 │                     │── [push] IncomingConnect ──►│ 署名・to・メンバー・nonce・期限を検証
 │◄── Acknowledged ────│                              │ （失敗なら Accept もプローブも送らない）
 │                     │◄──── [bidi] Accept ──────────│ in_reply_to=N, candidates=[R の候補]
-│                     │      署名・from==R を検証    │◄ Acknowledged
+│                     │      署名・from==R・宛先メンバーシップを検証    │◄ Acknowledged
 │◄─ [push] IncomingAccept ─│
 │ 3. N が応答待ちと一致、from==R、to==I を確認
 │
@@ -203,7 +219,7 @@ I            S1                          S2                 R
 │◄ [push] IncomingAccept ─────────────────────（以降は 7.2 と同じ）
 ```
 
-- 転送は**ベストエフォート**。`Acknowledged` は「転送キューに積んだ」の意味で、R に届いた保証ではない。S2 が R の購読を持たない、キューが満杯、リンクが切れている場合は黙って捨てられる。I は Accept が来ないことで 30 秒後に失敗を知る。
+- 転送は**ベストエフォート**。`ForwardConnect` の `Acknowledged` は転送キューに積めたことのみを意味し、到達保証ではない。S2 が R の購読を持たない、キューが満杯、リンクが切れている場合は黙って捨てられる。I は Accept が来ないことで 30 秒後に失敗を知る。
 - 全 sync リンクへ送るのは、宛先が購読している Signal を送り側が知らないため。購読者を持つ Signal だけが配信する。
 - 要求ノードは、`Rejected`（宛先が未接続・キュー満杯など）を返した Signal の次の Signal へ同じ要求を送る。最初に `Acknowledged` を返した Signal で打ち切る。
 
@@ -221,7 +237,7 @@ I            S1                          S2                 R
 
 1. 検証（署名・SPKI ↔ `node_id`・本文のデコード）に失敗 → 拒否。
 2. 有効なエントリがない → 採用（跳躍上限の基準がないため）。
-3. `seq` が小さい → `Stale`（`Register` には `Rejected`）。
+3. `seq` が小さい → `Stale`（`Register` には `Rejected(Stale)`）。
 4. `seq` が同じ: 本文ハッシュが同じなら `Duplicate`（TTL は延長しない）。異なる場合は**ハッシュの大きい方**が勝つ。
 5. `seq` が大きい → 採用。ただし通常レコードは現行から 100000 を超える跳躍なら拒否。トゥームストーンは常に採用できる。
 
@@ -255,7 +271,7 @@ Signal は信頼できない仲介者として設計されている。侵害さ�
 | レコード・Connect・Accept の偽造・改ざん | 不可 | ノードの署名とドメイン分離で検出される。署名者の SPKI が本文の送信者 NodeId と一致しないものは拒否 |
 | 他ノードへのなりすまし登録 | 不可 | Signal は `node_id` が接続の NodeId と一致する `Register` だけを受理する。同期経由でも署名で守られる |
 | 偽アドレスの提示 | 可 | 受け手は mTLS で相手を確認するので、機密性・認証は損なわれない（接続が失敗するだけ） |
-| 古い Connect の再送（リプレイ） | 緩和 | 受信ノードの nonce キャッシュと有効期限（30 秒）で拒否。Signal は nonce を保持しないので、Signal 自身がリプレイを止めるわけではない |
+| 古い Connect の再送（リプレイ） | 緩和 | Signal は受理済みの `seq` より古い要求を拒否。受信ノードは nonce キャッシュと有効期限（30 秒）で検査 |
 | 第三者宛プローブの誘導（反射） | 緩和 | Connect はメンバーの署名つきのものだけが処理される。プローブは 26 バイト固定・未登録セッションに無応答・50/s・セッションごとに上限（nat-traversal.md §7.1）。候補は無効なアドレスを除外し最大 8 件 |
 | メンバーによる大量要求 | 緩和 | ノードごとのレート制限（既定 10 秒に 50 要求）、フレーム 64 KiB、同時ストリーム 16 |
 | Signal 間のなりすまし | 不可 | `signal-sync` は mTLS 後にピア許可リストで照合する |
@@ -265,10 +281,6 @@ Signal は信頼できない仲介者として設計されている。侵害さ�
 
 **既知の限界（フェーズ1）:**
 
-- `Rejected` に理由がなく、ノードは原因（レート制限・宛先未接続・`seq` 古いなど）を区別できない。
-- `ConnectBody::seq` は署名されるが検証に使われていない。
-- Connect の宛先がメンバーかどうか、登録済みかどうかを Signal は確認しない（確認するのは受信ノード）。
-- ノードのハートビートで登録するレコードの `candidates` は空（`SignalSet` は候補を載せない）。接続のための候補は Connect / Accept の本文で運ばれる。
 - 同期は 3 台の完全メッシュを前提とする（再配信は送信元以外の全リンク）。Signal の台数を増やす場合は、再配信・ダイジェストの量を見直す必要がある。
 - 同期中のパーティションではレコードが一時的に食い違う（収束後に解消）。
 - Signal のレコードストアはメモリのみ。全 Signal が同時に再起動すると、ノードの次のハートビート（最大 20 秒）まで `Lookup` は空になる。
@@ -296,8 +308,8 @@ Signal は信頼できない仲介者として設計されている。侵害さ�
 
 ## 11. 実装していないもの
 
-- Signal によるメンバーシップ・失効の照合（フェーズ2）、SAN URI の cluster / role 照合（フェーズ2）。
+- Signal のメンバーシップと失効情報の Raft 連携（フェーズ2）、SAN URI の cluster / role 照合（フェーズ2）。
 - 承認端末向けの口（HTTPS/WSS）（フェーズ3）。
 - relay（`CandidateKind::Relay` の型だけがある）。
 - レコードの永続化。
-- Connect / Accept の配信保証、`Rejected` の理由コード。
+- Connect / Accept の配信保証。

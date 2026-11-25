@@ -5,9 +5,9 @@ M0 で決めた事項に、T1〜T5 の実装で確定した値を反映した。
 | ID | フェーズ1の決定 | 実装状況・確定した値 |
 | --- | --- | --- |
 | D1 | 非公開ライブラリ `qorynth-proto` にノードと Signal の共有型、署名、エンコードを置く。transport の `PeerId` は `NodeId` の型エイリアスとする。 | 実装済み。 |
-| D2 | Signal の Register 受理には、mTLS 証明書由来の ID と署名検証済みレコードの `node_id` の一致を要求する。チェーン検証と静的許可リストによるメンバーシップ照合は transport の verifier が担う。SAN URI の cluster/role 照合はフェーズ2で行う。 | Register・Connect・Accept とも、本文の送信者が接続の NodeId と一致しなければ `Rejected`。SAN URI 照合は未実装（フェーズ2）。 |
+| D2 | Signal の Register 受理には、mTLS 証明書由来の ID と署名検証済みレコードの `node_id` の一致を要求する。チェーン検証と静的許可リストによるメンバーシップ照合は transport の verifier が担う。SAN URI の cluster/role 照合はフェーズ2で行う。 | Register・Connect・Accept とも、本文の送信者が接続の NodeId と一致しなければ `Rejected(IdentityMismatch)`。Connect・Accept の宛先がメンバーシップに含まれなければ `Rejected(Unauthorized)`。SAN URI 照合は未実装（フェーズ2）。 |
 | D3 | ダイヤルごとに ClientConfig を作り、期待する `node_id` を verifier に束縛する。 | 実装済み。TLS 1.3 固定、0-RTT・セッション再開とも無効。CertificateVerify は ECDSA P-256 に固定。 |
-| D4 | `seq` はノード側の永続 `u64` カウンタとし、TTL は受信時刻を起点とする。同一 `seq` で本文が異なる場合は、受信した本文バイト列の SHA-256 が辞書順で大きい方を採用する。跳躍上限は設定可能で既定 100000。上限を超えるレコードは `Rejected` とし、トゥームストーンは適用できる。 | 実装済み。**跳躍上限 100000**（`max_seq_jump`）。**トゥームストーンは TTL × 5（既定 300 秒）保持**。同一本文の再送は TTL を延長しない。永続化は D8。 |
+| D4 | `seq` はノード側の永続 `u64` カウンタとし、TTL は受信時刻を起点とする。同一 `seq` で本文が異なる場合は、受信した本文バイト列の SHA-256 が辞書順で大きい方を採用する。跳躍上限は設定可能で既定 100000。上限を超えるレコードは `Rejected(Stale)` とし、トゥームストーンは適用できる。 | 実装済み。**跳躍上限 100000**（`max_seq_jump`）。**トゥームストーンは TTL × 5（既定 300 秒）保持**。同一本文の再送は TTL を延長しない。永続化は D8。Connect も `StateStore` から採番し、Signal は送信元ごとに最後に受理した値より小さい `seq` を拒否する。 |
 | D5 | postcard ペイロードにビッグエンディアンの u32 長さ接頭辞を付ける。要求ごとに双方向ストリーム1本を使い、応答を同じストリームで返す。Signal からの push は購読ストリームを使う。 | 実装済み。push は `Subscribe` で開いたまま維持する**双方向**ストリーム（M0 の「長期の単方向ストリーム」から変更）。最大フレームは node ↔ Signal 64 KiB、Signal 間 1 MiB。**レート制限は 10 秒に 50 要求**（ノードごと）、要求の受信猶予 10 秒、push キュー 64。 |
 | D6 | 決定的なエンコードに postcard を使う。v1 のフィールド順とバリアント順を固定する。 | 実装済み。署名検証は受信した本文バイト列に対して行う。 |
 | D7 | ring の `ECDSA_P256_SHA256_ASN1` で検証する。署名は `RecordSigner` 経由とし、フェーズ1は ring、後続で TPM の署名器を差し込めるようにする。 | 実装済み。3種類の署名に別々の v1 ドメイン（`qorynth/peer-record/v1`、`qorynth/connect/v1`、`qorynth/accept/v1`）。Connect の相対期限は Signal が配信時に付与し、ノード署名の対象外。TPM 署名器（`qorynth-tpm`）の TLS・レコード署名への統合はフェーズ2。 |
@@ -30,8 +30,8 @@ M0 で決めた事項に、T1〜T5 の実装で確定した値を反映した。
 
 - relay の要否（実環境の NAT 種別調査の結果で決める。既定オフ）。
 - 実環境でのタイミング値（keep-alive、TTL、プローブ間隔、レート制限）の調整。
-- Signal のレコード永続化、Connect / Accept の配信保証、`Rejected` の理由コード。
-- ハイブリッド PQ 鍵交換、`ConnectBody::seq` の検証への利用。
+- Signal のレコード永続化、Connect / Accept の配信保証。
+- ハイブリッド PQ 鍵交換。
 - 上の表で「未決」と書いた D10・D11・D13・D16・D17・D19〜D21。
 
 ## 接続層の強化

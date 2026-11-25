@@ -6,9 +6,9 @@ use std::{
 use bytes::BytesMut;
 use qorynth_proto::{
     AcceptBody, Candidate, CandidateKind, CandidateScope, ClientMsg, ConnectBody, FrameError,
-    NodeId, NonceCache, NonceError, PeerRecordBody, ProtocolConfig, RecordSigner, RingSigner, Role,
-    ServerMsg, SignatureError, SyncMsg, decode_frame, encode_frame, sign_accept, sign_connect,
-    sign_record, verify_accept, verify_connect, verify_record,
+    NodeId, NonceCache, NonceError, PeerRecordBody, ProtocolConfig, RecordSigner, RejectReason,
+    RingSigner, Role, ServerMsg, SignatureError, SyncMsg, decode_frame, encode_frame, sign_accept,
+    sign_connect, sign_record, verify_accept, verify_connect, verify_record,
 };
 
 fn record_body(signer: &dyn RecordSigner) -> PeerRecordBody {
@@ -310,7 +310,30 @@ fn client_msg_variant_indexes_are_stable_and_subscribe_is_last() {
 }
 
 #[test]
-fn sync_message_variant_indexes_are_stable() {
+fn rejected_message_and_reason_variant_indexes_are_stable() {
+    let reasons = [
+        (RejectReason::RateLimited, 0),
+        (RejectReason::Unauthorized, 1),
+        (RejectReason::IdentityMismatch, 2),
+        (RejectReason::Stale, 3),
+        (RejectReason::InvalidSignature, 4),
+        (RejectReason::NotSubscribed, 5),
+        (RejectReason::QueueFull, 6),
+        (RejectReason::Unsupported, 7),
+    ];
+    for (reason, index) in reasons {
+        let msg = ServerMsg::Rejected(reason);
+        let bytes = encode_frame(&msg, 16).unwrap();
+        assert_eq!(&bytes[..], &[0, 0, 0, 2, 4, index]);
+        assert_eq!(
+            decode_frame::<ServerMsg>(&mut BytesMut::from(&bytes[..]), 16).unwrap(),
+            Some(msg)
+        );
+    }
+}
+
+#[test]
+fn server_and_sync_message_variant_indexes_are_stable() {
     let sender = RingSigner::generate().unwrap();
     let id = NodeId::from_spki(sender.spki_der());
     let signed = sign_record(&record_body(&sender), &sender).unwrap();
@@ -335,6 +358,19 @@ fn sync_message_variant_indexes_are_stable() {
         &sender,
     )
     .unwrap();
+    let server_messages = [
+        (ServerMsg::Registered, 0),
+        (ServerMsg::Record(Some(signed.clone())), 1),
+        (ServerMsg::Observed("127.0.0.1:5000".parse().unwrap()), 2),
+        (ServerMsg::Acknowledged, 3),
+        (ServerMsg::IncomingConnect(connect.clone()), 5),
+        (ServerMsg::IncomingAccept(accept.clone()), 6),
+    ];
+    for (message, index) in server_messages {
+        let bytes = postcard::to_allocvec(&message).unwrap();
+        assert_eq!(bytes[0], index, "{message:?}");
+        assert_eq!(postcard::from_bytes::<ServerMsg>(&bytes).unwrap(), message);
+    }
     let messages = [
         (SyncMsg::Digest(Vec::new()), 0u8),
         (SyncMsg::Records(vec![signed]), 1),
