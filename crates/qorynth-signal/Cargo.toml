@@ -21,4 +21,5 @@ tracing.workspace = true
 [dev-dependencies]
 qorynth-node.path = "../qorynth-node"
 qorynth-transport = { workspace = true, features = ["test-util"] }
+postcard.workspace = true
 rustls.workspace = true

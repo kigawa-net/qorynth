@@ -601,6 +601,7 @@ name = "qorynth-signal"
 version = "0.0.0"
 dependencies = [
  "bytes",
+ "postcard",
  "qorynth-node",
  "qorynth-proto",
  "qorynth-transport",

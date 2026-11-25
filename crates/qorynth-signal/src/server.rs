@@ -3,7 +3,7 @@
 use std::{
     net::SocketAddr,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -11,7 +11,7 @@ use std::{
 
 use bytes::BytesMut;
 use qorynth_proto::{
-    ClientMsg, FrameError, NodeId, ProtocolConfig, ServerMsg, SignedAccept, SignedConnect,
+    ClientMsg, FrameError, NodeId, ProtocolConfig, ServerMsg, SignedAccept, SignedConnect, SyncMsg,
     decode_frame, encode_frame, verify_accept, verify_connect,
 };
 use qorynth_transport::{
@@ -22,7 +22,10 @@ use thiserror::Error;
 use tokio::{sync::mpsc, task::JoinSet, time::timeout};
 
 use crate::{
-    RateLimitConfig, RateLimiter, RecordStore, Subscribers, VerifiedRecord, registry::ApplyOutcome,
+    RateLimitConfig, RateLimiter, RecordStore, Subscribers, SyncConfig, SyncControl, SyncMesh,
+    VerifiedRecord,
+    registry::ApplyOutcome,
+    sync::{SharedStore, SharedSubscribers},
 };
 
 /// Application close code used when the server shuts down.
@@ -51,6 +54,9 @@ pub struct SignalConfig {
     pub push_queue: usize,
     /// How often expired records are swept from the store.
     pub sweep_interval: Duration,
+    /// Replication with the other Signals. `None` runs a standalone server; it can also be
+    /// set after binding with [`SignalServer::with_sync`] once peer ports are known.
+    pub sync: Option<SyncConfig>,
 }
 
 impl SignalConfig {
@@ -64,14 +70,16 @@ impl SignalConfig {
             request_timeout: Duration::from_secs(10),
             push_queue: 64,
             sweep_interval: Duration::from_secs(10),
+            sync: None,
         }
     }
 }
 
 struct Shared {
     cfg: SignalConfig,
-    store: Mutex<RecordStore>,
-    subscribers: Mutex<Subscribers<mpsc::Sender<ServerMsg>>>,
+    store: SharedStore,
+    subscribers: SharedSubscribers,
+    mesh: OnceLock<SyncMesh>,
     limiter: Mutex<RateLimiter>,
     next_generation: AtomicU64,
 }
@@ -102,16 +110,52 @@ pub struct SignalServer {
 
 impl SignalServer {
     pub fn bind(cfg: SignalConfig) -> Result<Self, SignalError> {
-        let endpoint_cfg = cfg.endpoint.clone().with_alpns([Alpn::Signal])?;
+        // SignalSync is accepted for replication; only configured Signal peers may use it.
+        let endpoint_cfg = cfg
+            .endpoint
+            .clone()
+            .with_alpns([Alpn::Signal, Alpn::SignalSync])?;
         let endpoint = PeerEndpoint::bind(cfg.listen, endpoint_cfg)?;
+        let sync = cfg.sync.clone();
         let shared = Arc::new(Shared {
             limiter: Mutex::new(RateLimiter::new(cfg.rate_limit)),
             cfg,
-            store: Mutex::new(RecordStore::new()),
-            subscribers: Mutex::new(Subscribers::new()),
+            store: Arc::new(Mutex::new(RecordStore::new())),
+            subscribers: Arc::new(Mutex::new(Subscribers::new())),
+            mesh: OnceLock::new(),
             next_generation: AtomicU64::new(1),
         });
-        Ok(Self { endpoint, shared })
+        let server = Self { endpoint, shared };
+        Ok(match sync {
+            Some(sync) => server.with_sync(sync),
+            None => server,
+        })
+    }
+
+    /// Enable replication with the configured peers. Replaces any earlier setting only
+    /// before the server starts serving; a second call is ignored.
+    pub fn with_sync(self, sync: SyncConfig) -> Self {
+        let mesh = SyncMesh::new(
+            sync,
+            self.endpoint.local_peer_id(),
+            self.shared.store.clone(),
+            self.shared.subscribers.clone(),
+            self.shared.cfg.protocol.clone(),
+        );
+        if self.shared.mesh.set(mesh).is_err() {
+            tracing::warn!("sync was already configured; ignoring the new settings");
+        }
+        self
+    }
+
+    /// The replication state (link count, control); `None` when sync is not configured.
+    pub fn sync_mesh(&self) -> Option<SyncMesh> {
+        self.shared.mesh.get().cloned()
+    }
+
+    /// Pause/resume handle for replication; `None` when sync is not configured.
+    pub fn sync_control(&self) -> Option<SyncControl> {
+        self.shared.mesh.get().map(SyncMesh::control)
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, SignalError> {
@@ -135,6 +179,9 @@ impl SignalServer {
         let Self { endpoint, shared } = self;
         tokio::pin!(shutdown);
         let mut tasks: JoinSet<()> = JoinSet::new();
+        if let Some(mesh) = shared.mesh.get() {
+            mesh.spawn_dialers(&endpoint, &mut tasks);
+        }
         let mut sweep =
             tokio::time::interval(shared.cfg.sweep_interval.max(Duration::from_millis(10)));
         loop {
@@ -165,6 +212,13 @@ impl SignalServer {
 
 async fn handle_connection(shared: Arc<Shared>, connection: AuthenticatedConnection) {
     let peer = connection.peer_id();
+    if connection.negotiated_alpn() == Alpn::SignalSync {
+        match shared.mesh.get() {
+            Some(mesh) => mesh.accept_link(connection).await,
+            None => connection.close(SHUTDOWN_CODE, b"sync is not enabled"),
+        }
+        return;
+    }
     let generation = shared.next_generation.fetch_add(1, Ordering::Relaxed);
     let connection = Arc::new(connection);
     tracing::info!(node = %peer, event = "connected");
@@ -296,7 +350,21 @@ fn process(
                 );
                 return (ServerMsg::Rejected, "identity_mismatch");
             }
+            let copy = shared.mesh.get().map(|_| signed.clone());
             let outcome = lock(&shared.store).apply(signed, Instant::now(), &shared.cfg.protocol);
+            // Records that changed the store are replicated at once; the rest are not news.
+            if let (Some(mesh), Some(copy)) = (shared.mesh.get(), copy)
+                && matches!(
+                    outcome,
+                    ApplyOutcome::Accepted { .. }
+                        | ApplyOutcome::ConflictResolved {
+                            incoming_won: true,
+                            ..
+                        }
+                )
+            {
+                mesh.broadcast_records(vec![copy]);
+            }
             match outcome {
                 ApplyOutcome::Accepted { .. } => (ServerMsg::Registered, "accepted"),
                 ApplyOutcome::Duplicate => (ServerMsg::Registered, "duplicate"),
@@ -355,14 +423,20 @@ fn relay_connect(
         return (ServerMsg::Rejected, "identity_mismatch");
     }
     // Signal, not the sender, supplies the lifetime; it is outside the node signature.
-    let ttl = shared
-        .cfg
-        .protocol
-        .connect_ttl
-        .as_secs()
-        .clamp(1, u64::from(u32::MAX));
-    signed.expires_secs = ttl as u32;
-    push(shared, body.to, ServerMsg::IncomingConnect(signed))
+    signed.expires_secs = connect_ttl_secs(&shared.cfg.protocol);
+    let to = body.to;
+    push(
+        shared,
+        to,
+        ServerMsg::IncomingConnect(signed.clone()),
+        SyncMsg::ForwardConnect(signed),
+    )
+}
+
+/// Lifetime Signal stamps on a delivered Connect, in whole seconds (at least 1).
+pub(crate) fn connect_ttl_secs(protocol: &ProtocolConfig) -> u32 {
+    let secs = protocol.connect_ttl.as_secs().clamp(1, u64::from(u32::MAX));
+    u32::try_from(secs).unwrap_or(u32::MAX)
 }
 
 fn relay_accept(shared: &Shared, peer: NodeId, signed: SignedAccept) -> (ServerMsg, &'static str) {
@@ -377,13 +451,29 @@ fn relay_accept(shared: &Shared, peer: NodeId, signed: SignedAccept) -> (ServerM
         tracing::warn!(node = %peer, claimed = %body.from, "accept: sender mismatch");
         return (ServerMsg::Rejected, "identity_mismatch");
     }
-    push(shared, body.to, ServerMsg::IncomingAccept(signed))
+    let to = body.to;
+    push(
+        shared,
+        to,
+        ServerMsg::IncomingAccept(signed.clone()),
+        SyncMsg::ForwardAccept(signed),
+    )
 }
 
-/// Deliver to a locally subscribed node. Forwarding to other Signals is M5.
-fn push(shared: &Shared, to: NodeId, msg: ServerMsg) -> (ServerMsg, &'static str) {
-    let Some(tx) = lock(&shared.subscribers).get(to) else {
-        return (ServerMsg::Rejected, "target_not_connected");
+/// Deliver to a locally subscribed node; otherwise hand `forward` to the other Signals,
+/// which deliver it if the target is subscribed to them.
+fn push(
+    shared: &Shared,
+    to: NodeId,
+    msg: ServerMsg,
+    forward: SyncMsg,
+) -> (ServerMsg, &'static str) {
+    let local = lock(&shared.subscribers).get(to);
+    let Some(tx) = local else {
+        return match shared.mesh.get() {
+            Some(mesh) if mesh.forward(&forward) > 0 => (ServerMsg::Acknowledged, "forwarded"),
+            _ => (ServerMsg::Rejected, "target_not_connected"),
+        };
     };
     match tx.try_send(msg) {
         Ok(()) => (ServerMsg::Acknowledged, "delivered"),

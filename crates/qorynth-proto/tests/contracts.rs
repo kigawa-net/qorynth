@@ -308,3 +308,43 @@ fn client_msg_variant_indexes_are_stable_and_subscribe_is_last() {
         &[0, 0, 0, 1, 5]
     );
 }
+
+#[test]
+fn sync_message_variant_indexes_are_stable() {
+    let sender = RingSigner::generate().unwrap();
+    let id = NodeId::from_spki(sender.spki_der());
+    let signed = sign_record(&record_body(&sender), &sender).unwrap();
+    let connect = sign_connect(
+        &qorynth_proto::ConnectBody {
+            from: id,
+            to: NodeId::from_bytes([9; 32]),
+            nonce: [1; 16],
+            seq: 1,
+            candidates: Vec::new(),
+        },
+        &sender,
+    )
+    .unwrap();
+    let accept = sign_accept(
+        &qorynth_proto::AcceptBody {
+            from: id,
+            to: NodeId::from_bytes([9; 32]),
+            in_reply_to: [1; 16],
+            candidates: Vec::new(),
+        },
+        &sender,
+    )
+    .unwrap();
+    let messages = [
+        (SyncMsg::Digest(Vec::new()), 0u8),
+        (SyncMsg::Records(vec![signed]), 1),
+        (SyncMsg::Want(vec![id]), 2),
+        (SyncMsg::ForwardConnect(connect), 3),
+        (SyncMsg::ForwardAccept(accept), 4),
+    ];
+    for (message, index) in messages {
+        let bytes = postcard::to_allocvec(&message).unwrap();
+        assert_eq!(bytes[0], index, "{message:?}");
+        assert_eq!(postcard::from_bytes::<SyncMsg>(&bytes).unwrap(), message);
+    }
+}

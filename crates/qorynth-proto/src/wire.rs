@@ -71,6 +71,13 @@ pub enum SyncMsg {
     /// Entries contain the node ID, sequence number and SHA-256 of the signed body.
     Digest(Vec<(NodeId, u64, [u8; 32])>),
     Records(Vec<SignedRecord>),
+    /// Ask the peer for its current record of each node. Appended after `Records` to keep
+    /// earlier postcard variant indexes stable.
+    Want(Vec<NodeId>),
+    /// A Connect relayed between Signals for a node subscribed to the receiving Signal.
+    ForwardConnect(SignedConnect),
+    /// An Accept relayed between Signals; see `ForwardConnect`.
+    ForwardAccept(SignedAccept),
 }
 
 // Serde's binary SocketAddrV6 encoding omits flowinfo and the link-local scope ID.
