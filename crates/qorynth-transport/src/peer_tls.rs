@@ -18,7 +18,7 @@ use rustls::{
     CertificateError, DigitallySignedStruct, DistinguishedName, RootCertStore, SignatureScheme,
 };
 
-use crate::{ALPN_PROTOCOL, PeerId, TransportError};
+use crate::{Alpn, PeerId, TransportError};
 
 const PEER_SIGNATURE: SignatureScheme = SignatureScheme::ECDSA_NISTP256_SHA256;
 
@@ -129,6 +129,7 @@ pub struct PeerEndpointConfig {
     provider: Arc<CryptoProvider>,
     members: Arc<RwLock<HashSet<PeerId>>>,
     transport: Arc<TransportConfig>,
+    alpns: Vec<Alpn>,
     pub(crate) accept: PeerAcceptConfig,
     pub(crate) local_peer_id: PeerId,
     pub(crate) handshake_timeout: Duration,
@@ -160,6 +161,7 @@ impl PeerEndpointConfig {
             provider,
             members: Arc::new(RwLock::new(members.into_iter().collect())),
             transport: PeerTransportConfig::default().build()?,
+            alpns: vec![Alpn::P2p],
             accept: PeerAcceptConfig::default(),
             local_peer_id,
             handshake_timeout,
@@ -176,6 +178,31 @@ impl PeerEndpointConfig {
     /// Return a snapshot of the current trusted membership.
     pub fn members(&self) -> HashSet<PeerId> {
         self.read_members().clone()
+    }
+
+    /// Set the application protocols this endpoint accepts and may request. The default is
+    /// [`Alpn::P2p`] only. An empty list is rejected.
+    pub fn with_alpns(
+        mut self,
+        alpns: impl IntoIterator<Item = Alpn>,
+    ) -> Result<Self, TransportError> {
+        let mut list: Vec<Alpn> = Vec::new();
+        for alpn in alpns {
+            if !list.contains(&alpn) {
+                list.push(alpn);
+            }
+        }
+        if list.is_empty() {
+            return Err(TransportError::InvalidTransportConfig(
+                "at least one ALPN protocol is required",
+            ));
+        }
+        self.alpns = list;
+        Ok(self)
+    }
+
+    pub(crate) fn alpns(&self) -> &[Alpn] {
+        &self.alpns
     }
 
     /// Set transport limits for endpoints subsequently bound using this config.
@@ -231,7 +258,7 @@ impl PeerEndpointConfig {
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_client_cert_verifier(Arc::new(verifier))
             .with_cert_resolver(self.identity.clone());
-        tls.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
+        tls.alpn_protocols = self.alpns.iter().map(|a| a.as_bytes().to_vec()).collect();
         tls.max_early_data_size = 0;
         tls.send_tls13_tickets = 0;
         tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
@@ -239,22 +266,45 @@ impl PeerEndpointConfig {
         Ok(tls)
     }
 
+    #[cfg(test)]
     pub(crate) fn client_config(
         &self,
         expected_peer: PeerId,
         rejection: DialRejection,
     ) -> Result<quinn::ClientConfig, TransportError> {
-        let tls = self.client_tls_config(expected_peer, rejection)?;
+        self.client_config_with_alpn(expected_peer, rejection, Alpn::P2p)
+    }
+
+    pub(crate) fn client_config_with_alpn(
+        &self,
+        expected_peer: PeerId,
+        rejection: DialRejection,
+        alpn: Alpn,
+    ) -> Result<quinn::ClientConfig, TransportError> {
+        let tls = self.client_tls_config_with_alpn(expected_peer, rejection, alpn)?;
         let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
         config.transport_config(self.transport.clone());
         Ok(config)
     }
 
+    #[cfg(test)]
     pub(crate) fn client_tls_config(
         &self,
         expected_peer: PeerId,
         rejection: DialRejection,
     ) -> Result<rustls::ClientConfig, TransportError> {
+        self.client_tls_config_with_alpn(expected_peer, rejection, Alpn::P2p)
+    }
+
+    pub(crate) fn client_tls_config_with_alpn(
+        &self,
+        expected_peer: PeerId,
+        rejection: DialRejection,
+        alpn: Alpn,
+    ) -> Result<rustls::ClientConfig, TransportError> {
+        if !self.alpns.contains(&alpn) {
+            return Err(TransportError::InvalidAlpn);
+        }
         if !self.read_members().contains(&expected_peer) {
             return Err(TransportError::NotMember(expected_peer));
         }
@@ -270,7 +320,7 @@ impl PeerEndpointConfig {
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier))
             .with_client_cert_resolver(self.identity.clone());
-        tls.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
+        tls.alpn_protocols = vec![alpn.as_bytes().to_vec()];
         tls.enable_sni = false;
         tls.enable_early_data = false;
         tls.resumption = Resumption::disabled();

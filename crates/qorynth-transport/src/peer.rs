@@ -16,8 +16,7 @@ use tokio::{
 };
 
 use crate::{
-    ALPN_PROTOCOL, PeerEndpointConfig, PeerId, RecvStream, SendStream, VarInt,
-    peer_tls::DialRejection,
+    Alpn, PeerEndpointConfig, PeerId, RecvStream, SendStream, VarInt, peer_tls::DialRejection,
 };
 
 /// QUIC application close code for a connection that lost duplicate selection.
@@ -67,7 +66,7 @@ pub enum TransportError {
     EndpointClosed,
     #[error("authenticated QUIC connection has no peer certificate")]
     MissingPeerCertificate,
-    #[error("authenticated QUIC connection did not negotiate qorynth-p2p/1")]
+    #[error("QUIC connection did not negotiate an accepted ALPN protocol")]
     InvalidAlpn,
     #[error("cannot finish QUIC authentication confirmation: {0}")]
     ConfirmationSend(#[from] quinn::ClosedStream),
@@ -80,7 +79,7 @@ pub enum TransportError {
 pub struct PeerEndpoint {
     endpoint: Endpoint,
     config: Arc<PeerEndpointConfig>,
-    connections: Arc<Mutex<HashMap<PeerId, RegisteredConnection>>>,
+    connections: Arc<Mutex<HashMap<(PeerId, Alpn), RegisteredConnection>>>,
     handshake_slots: Arc<Semaphore>,
     results_tx: mpsc::Sender<HandshakeResult>,
     results_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<HandshakeResult>>>,
@@ -150,17 +149,30 @@ impl PeerEndpoint {
         addr: SocketAddr,
         expected_peer: PeerId,
     ) -> Result<AuthenticatedConnection, TransportError> {
+        self.connect_with_alpn(addr, expected_peer, Alpn::P2p).await
+    }
+
+    /// Dial a UDP address, authenticating the specified member and requesting `alpn`.
+    ///
+    /// Fails with [`TransportError::InvalidAlpn`] if `alpn` is not in this endpoint's
+    /// accepted list or the server negotiates anything else.
+    pub async fn connect_with_alpn(
+        &self,
+        addr: SocketAddr,
+        expected_peer: PeerId,
+        alpn: Alpn,
+    ) -> Result<AuthenticatedConnection, TransportError> {
         let rejection = DialRejection::default();
         let config = self
             .config
-            .client_config(expected_peer, rejection.clone())?;
+            .client_config_with_alpn(expected_peer, rejection.clone(), alpn)?;
         // Quinn requires a name parameter. TLS uses the pinned PeerId and sends no SNI.
         let connecting = self
             .endpoint
             .connect_with(config, addr, "qorynth.invalid")?;
         let deadline = self.config.handshake_timeout;
         let result = timeout(deadline, async {
-            let connection = AuthenticatedConnection::new(connecting.await?)?;
+            let connection = AuthenticatedConnection::new(connecting.await?, self.config.alpns())?;
             // Quinn completes Connecting on the dialer before the listener has verified
             // the client certificate. The listener signals successful verification with
             // an empty, finished unidirectional stream before any application streams.
@@ -235,7 +247,8 @@ impl PeerEndpoint {
         let deadline = self.config.handshake_timeout;
         tokio::spawn(async move {
             let result = timeout(deadline, async {
-                let connection = AuthenticatedConnection::new(incoming.await?)?;
+                let connection =
+                    AuthenticatedConnection::new(incoming.await?, endpoint.config.alpns())?;
                 let confirmation = connection.inner.open_uni().await?;
                 endpoint.register(connection, Some(confirmation))
             })
@@ -252,6 +265,7 @@ impl PeerEndpoint {
         confirmation: Option<SendStream>,
     ) -> Result<AuthenticatedConnection, TransportError> {
         let peer = connection.peer_id;
+        let key = (peer, connection.alpn);
         // Keep the membership read lock through registration so a handshake that raced
         // with removal cannot add a connection after set_members followed by revoke.
         let members = self.config.read_members();
@@ -260,7 +274,8 @@ impl PeerEndpoint {
             return Err(TransportError::NotMember(peer));
         }
 
-        // All entries use the single verified ALPN. Both ends keep the connection
+        // Entries are keyed by peer and ALPN, so a signaling connection never displaces a
+        // P2P connection. Within one key, both ends keep the connection
         // with the larger TLS exporter value so crossing dials cannot each close
         // the connection the other end selected.
         let mut rank = [0; 32];
@@ -276,7 +291,7 @@ impl PeerEndpoint {
             return Err(error.into());
         }
         if connections
-            .get(&peer)
+            .get(&key)
             .is_some_and(|old| old.rank >= rank && old.connection.close_reason().is_none())
         {
             connection.close(DUPLICATE_CONNECTION_CODE, b"duplicate peer connection");
@@ -287,7 +302,7 @@ impl PeerEndpoint {
         }
         let inner = connection.inner.clone();
         if let Some(old) = connections.insert(
-            peer,
+            key,
             RegisteredConnection {
                 rank,
                 connection: inner.clone(),
@@ -302,10 +317,10 @@ impl PeerEndpoint {
             inner.closed().await;
             if let Some(registry) = registry.upgrade() {
                 let mut connections = registry.lock().unwrap_or_else(PoisonError::into_inner);
-                if connections.get(&peer).is_some_and(|registered| {
+                if connections.get(&key).is_some_and(|registered| {
                     registered.connection.stable_id() == inner.stable_id()
                 }) {
-                    connections.remove(&peer);
+                    connections.remove(&key);
                 }
             }
         });
@@ -320,8 +335,15 @@ impl PeerEndpoint {
             .connections
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(registered) = connections.remove(&peer_id) {
-            registered.connection.close(code, b"peer revoked");
+        let keys: Vec<_> = connections
+            .keys()
+            .filter(|(peer, _)| *peer == peer_id)
+            .copied()
+            .collect();
+        for key in keys {
+            if let Some(registered) = connections.remove(&key) {
+                registered.connection.close(code, b"peer revoked");
+            }
         }
     }
 
@@ -343,6 +365,7 @@ impl PeerEndpoint {
 pub struct AuthenticatedConnection {
     inner: quinn::Connection,
     peer_id: PeerId,
+    alpn: Alpn,
 }
 
 impl Drop for AuthenticatedConnection {
@@ -356,14 +379,17 @@ impl Drop for AuthenticatedConnection {
 }
 
 impl AuthenticatedConnection {
-    fn new(inner: quinn::Connection) -> Result<Self, TransportError> {
+    fn new(inner: quinn::Connection, accepted: &[Alpn]) -> Result<Self, TransportError> {
         let handshake = inner
             .handshake_data()
             .and_then(|data| data.downcast::<HandshakeData>().ok())
             .ok_or(TransportError::InvalidAlpn)?;
-        if handshake.protocol.as_deref() != Some(ALPN_PROTOCOL) {
-            return Err(TransportError::InvalidAlpn);
-        }
+        let alpn = handshake
+            .protocol
+            .as_deref()
+            .and_then(Alpn::from_bytes)
+            .filter(|alpn| accepted.contains(alpn))
+            .ok_or(TransportError::InvalidAlpn)?;
         let certificates = inner
             .peer_identity()
             .and_then(|identity| identity.downcast::<Vec<CertificateDer<'static>>>().ok())
@@ -372,7 +398,11 @@ impl AuthenticatedConnection {
             .first()
             .ok_or(TransportError::MissingPeerCertificate)?;
         let peer_id = PeerId::from_certificate(cert)?;
-        Ok(Self { inner, peer_id })
+        Ok(Self {
+            inner,
+            peer_id,
+            alpn,
+        })
     }
 
     pub fn peer_id(&self) -> PeerId {
@@ -384,8 +414,14 @@ impl AuthenticatedConnection {
         self.inner.remote_address()
     }
 
+    /// The negotiated ALPN protocol name.
     pub fn alpn(&self) -> &'static [u8] {
-        ALPN_PROTOCOL
+        self.alpn.as_bytes()
+    }
+
+    /// The negotiated ALPN protocol.
+    pub fn negotiated_alpn(&self) -> Alpn {
+        self.alpn
     }
 
     pub async fn open_bi(&self) -> Result<(SendStream, RecvStream), TransportError> {

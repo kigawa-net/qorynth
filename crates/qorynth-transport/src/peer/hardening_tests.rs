@@ -15,6 +15,8 @@ use crate::{CertificateAuthority, Identity, PeerAcceptConfig};
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const LOOPBACK: SocketAddr =
     SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
+use crate::ALPN_PROTOCOL;
+
 const OTHER_ALPN: &[u8] = b"qorynth-other/1";
 // TLS alert descriptions as QUIC CRYPTO_ERROR codes (0x100 + alert).
 const NO_APPLICATION_PROTOCOL: u64 = 0x178;

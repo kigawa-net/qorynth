@@ -21,6 +21,34 @@ pub type PeerId = qorynth_proto::NodeId;
 /// ALPN protocol used by Qorynth peer connections.
 pub const ALPN_PROTOCOL: &[u8] = qorynth_proto::ALPN_P2P;
 
+/// Application protocols a Qorynth endpoint can accept or request.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Alpn {
+    /// Node-to-node data connections (`qorynth-p2p/1`).
+    P2p,
+    /// Node-to-signaling-server connections (`qorynth-signal/1`).
+    Signal,
+    /// Signaling-server replication connections (`qorynth-signal-sync/1`).
+    SignalSync,
+}
+
+impl Alpn {
+    pub const fn as_bytes(self) -> &'static [u8] {
+        match self {
+            Self::P2p => qorynth_proto::ALPN_P2P,
+            Self::Signal => qorynth_proto::ALPN_SIGNAL,
+            Self::SignalSync => qorynth_proto::ALPN_SIGNAL_SYNC,
+        }
+    }
+
+    /// Map a negotiated protocol name back to a known protocol.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        [Self::P2p, Self::Signal, Self::SignalSync]
+            .into_iter()
+            .find(|alpn| alpn.as_bytes() == bytes)
+    }
+}
+
 /// Exchange a probe datagram and receive the address observed by a remote peer.
 pub async fn udp_hole_punch_probe(
     socket: &tokio::net::UdpSocket,

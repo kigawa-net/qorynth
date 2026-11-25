@@ -592,6 +592,10 @@ version = "0.0.0"
 [[package]]
 name = "qorynth-signal"
 version = "0.0.0"
+dependencies = [
+ "qorynth-proto",
+ "thiserror",
+]
 
 [[package]]
 name = "qorynth-threshold"

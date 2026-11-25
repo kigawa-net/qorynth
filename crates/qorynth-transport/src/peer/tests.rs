@@ -53,7 +53,7 @@ fn registered(endpoint: &PeerEndpoint, peer: PeerId) -> Option<usize> {
         .connections
         .lock()
         .unwrap()
-        .get(&peer)
+        .get(&(peer, Alpn::P2p))
         .map(|entry| entry.connection.stable_id())
 }
 
@@ -264,5 +264,103 @@ fn transport_limits_are_applied_in_both_directions() -> TestResult {
     ] {
         assert!(transport.contains(field), "{transport}");
     }
+    Ok(())
+}
+
+fn multi_alpn_pair(
+    client: &[Alpn],
+    server: &[Alpn],
+) -> TestResult<(PeerEndpointConfig, PeerEndpointConfig)> {
+    let (c, s) = pair_configs()?;
+    Ok((
+        c.with_alpns(client.iter().copied())?,
+        s.with_alpns(server.iter().copied())?,
+    ))
+}
+
+#[tokio::test]
+async fn requested_alpn_is_negotiated_and_connections_coexist() -> TestResult {
+    let all = [Alpn::P2p, Alpn::Signal, Alpn::SignalSync];
+    let (client_config, server_config) = multi_alpn_pair(&all, &all)?;
+    let client = PeerEndpoint::bind(LOOPBACK, client_config)?;
+    let server = PeerEndpoint::bind(LOOPBACK, server_config)?;
+    let addr = server.local_addr()?;
+    let server_id = server.local_peer_id();
+    let mut held = Vec::new();
+    for alpn in all {
+        let (out, inn) = timeout(DEADLINE * 2, async {
+            tokio::join!(
+                client.connect_with_alpn(addr, server_id, alpn),
+                server.accept()
+            )
+        })
+        .await?;
+        let (out, inn) = (out?, inn?);
+        assert_eq!(out.alpn(), alpn.as_bytes());
+        assert_eq!(inn.alpn(), alpn.as_bytes());
+        assert_eq!(out.negotiated_alpn(), alpn);
+        held.push((out, inn));
+    }
+    // Different ALPNs to one peer are independent registry entries.
+    assert!(
+        held.iter()
+            .all(|(out, _)| out.inner.close_reason().is_none())
+    );
+    // Revocation closes every ALPN connection for the peer.
+    server.revoke(client.local_peer_id(), VarInt::from_u32(7));
+    for (_, inn) in &held {
+        assert!(inn.inner.close_reason().is_some());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn alpn_outside_accepted_list_is_rejected() -> TestResult {
+    // Local request outside the dialer's own list is refused before any handshake.
+    let (client_config, server_config) = multi_alpn_pair(&[Alpn::P2p], &[Alpn::P2p, Alpn::Signal])?;
+    let client = PeerEndpoint::bind(LOOPBACK, client_config)?;
+    let server = PeerEndpoint::bind(LOOPBACK, server_config)?;
+    let addr = server.local_addr()?;
+    let error = client
+        .connect_with_alpn(addr, server.local_peer_id(), Alpn::Signal)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, TransportError::InvalidAlpn), "{error:?}");
+
+    // Server that does not accept the requested ALPN refuses the handshake.
+    let (client_config, server_config) = multi_alpn_pair(&[Alpn::P2p, Alpn::Signal], &[Alpn::P2p])?;
+    let client = PeerEndpoint::bind(LOOPBACK, client_config)?;
+    let server = PeerEndpoint::bind(LOOPBACK, server_config)?;
+    let addr = server.local_addr()?;
+    let (out, inn) = timeout(DEADLINE * 2, async {
+        tokio::join!(
+            client.connect_with_alpn(addr, server.local_peer_id(), Alpn::Signal),
+            server.accept()
+        )
+    })
+    .await?;
+    assert!(out.is_err());
+    assert!(inn.is_err());
+
+    // Control: the accepted ALPN still works on the same endpoints.
+    let (out, inn) = timeout(DEADLINE * 2, async {
+        tokio::join!(
+            client.connect_with_alpn(addr, server.local_peer_id(), Alpn::P2p),
+            server.accept()
+        )
+    })
+    .await?;
+    assert_eq!(out?.alpn(), Alpn::P2p.as_bytes());
+    assert_eq!(inn?.alpn(), Alpn::P2p.as_bytes());
+    Ok(())
+}
+
+#[test]
+fn empty_alpn_list_is_invalid() -> TestResult {
+    let (config, _) = pair_configs()?;
+    assert!(matches!(
+        config.with_alpns([]),
+        Err(TransportError::InvalidTransportConfig(_))
+    ));
     Ok(())
 }
