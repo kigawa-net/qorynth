@@ -1,6 +1,6 @@
 # P2P 通信層設計 — Qorynth
 
-> **状態:** 設計案（フェーズ1 向け）。性能値はすべて机上見積もりであり、プロトタイプでの計測が必要。
+> **状態:** フェーズ1（T1〜T5）の実装に合わせて更新済み。実装は `qorynth-proto` / `qorynth-transport` / `qorynth-signal` / `qorynth-node`。性能値は机上見積もりのまま（実環境での計測は未了）。Signaling プロトコルの詳細は [signaling-protocol.md](signaling-protocol.md)。
 > **関連資料:** [設計概要](design-overview.md) / [アーキテクチャ](architecture.md) / [開発計画](development-plan.md) / [閾値暗号プロトコル選定](threshold-crypto.md)
 
 ## 0. 要約
@@ -81,21 +81,37 @@
 
 - NAT 越えの標準手順がなく、実装・検証負荷が自前で発生する。
 - 一部ネットワークで UDP が制限される。フォールバック設計が必要。
-- ライブラリが言語に依存し、TPM 鍵による署名や 0-RTT 無効化などの要件を満たすか選定時の確認が必要（§8）。
+- ライブラリ依存の要件（TPM 鍵による署名、0-RTT 無効化、ソケット共有）は quinn 0.11 + rustls 0.23 で満たせることをスパイクで確認済み（§8.1、tech-stack.md §8-1）。
 
 ### 2.3 プロトコル設定の方針
 
-| 項目 | 方針 |
+実装は `qorynth-transport`（`PeerEndpointConfig` / `PeerTransportConfig`）と `qorynth-proto`（`ProtocolConfig`）にある。
+
+| 項目 | 方針・実装値 |
 |---|---|
-| TLS バージョン | TLS 1.3 のみ。TLS 1.2 以下を無効化 |
-| 署名鍵 | ECDSA P-256（TPM 2.0 で標準的にサポートされる）。ノード鍵は TPM 内で非エクスポート |
-| 鍵交換 | X25519 を基本とし、使用ライブラリが対応していれば X25519MLKEM768 等のハイブリッドを有効化（threshold-crypto.md §3.4 の耐量子方針と整合。対応可否は §8 で確認） |
-| ALPN | `qorynth-raft/1`、`qorynth-decrypt/1`（seal ↔ node）、`qorynth-ceremony/1`（DKG・Resharing）、`qorynth-signal/1`（node ↔ signal）、`qorynth-signal-sync/1`（signal ↔ signal）。**不一致なら接続拒否**し、用途を越えた利用を防ぐ |
-| 接続の単位 | Peer ペア × ALPN ごとに別接続。Raft と復号が互いの輻輳・フロー制御に影響しない（3 ノード規模なので接続数は問題にならない） |
-| 0-RTT | **無効**（サーバー側でも早期データを受理しない） |
-| Retry / アドレス検証 | 公開される Signaling は Retry トークンを有効化し、アドレス偽装によるリソース消費・増幅を抑える |
-| キープアライブ / アイドル | 例: PING 間隔 5〜10 秒、アイドルタイムアウト 20〜30 秒。NAT の UDP マッピング保持時間（機器により 30 秒〜数分程度）より短くマッピングを維持する。値は計測で調整 |
-| UDP ソケット | **1 プロセス 1 UDP ソケットを共有**（Signaling 接続・Peer 接続・hole punch が同一の外部ポートを使う）。NAT マッピングを一貫させるため必須 |
+| TLS バージョン | TLS 1.3 のみ。TLS 1.2 以下は無効（verifier も TLS 1.2 署名を拒否） |
+| 署名鍵 | ECDSA P-256。TLS の CertificateVerify は ECDSA P-256 / SHA-256 に固定する。ノード鍵は TPM 2.0 内で非エクスポート（`qorynth-tpm` の `rustls::sign::Signer` ラッパ。結果は tech-stack.md §8-1） |
+| 鍵交換 | rustls（ring プロバイダ）の既定。ハイブリッド PQ 鍵交換は未対応（§8.1） |
+| ALPN（フェーズ1 実装済み） | `qorynth-p2p/1`（ノード間汎用）、`qorynth-signal/1`（node ↔ signal）、`qorynth-signal-sync/1`（signal ↔ signal）の 3 つ。クライアントは 1 つだけを提示し、サーバーは自分の許可リストにない ALPN を拒否する。Signal は `signal` と `signal-sync` を受け付け、`signal-sync` は設定された Signal ピアだけが使える（§3.4） |
+| ALPN（後続フェーズ・未実装） | `qorynth-raft/1`、`qorynth-decrypt/1`（seal ↔ node）、`qorynth-ceremony/1`（DKG・Resharing）。フェーズ2 以降で追加する |
+| 接続の単位 | Peer ペア × ALPN ごとに別接続。重複解決も (NodeId, ALPN) 単位（§2.4） |
+| 0-RTT | **無効**（クライアントは `enable_early_data = false`、サーバーは `max_early_data_size = 0`）。セッション再開も無効（クライアントは `Resumption::disabled()`、サーバーはチケットを発行せずセッションを保存しない） |
+| Retry / アドレス検証 | 既定で有効（`PeerAcceptConfig::retry_unvalidated = true`）。送信元未検証の Initial には Retry を返し、TLS 状態を確保しない |
+| 受付の上限 | 同時ハンドシェイク 32、受付待ち 64、待ち 1 件あたりの追加バッファ 16 KiB、全体 1 MiB。いずれも `PeerAcceptConfig` で設定可。ハンドシェイクの期限は `PeerEndpointConfig::new` の引数 |
+| キープアライブ / アイドル | keep-alive **7 秒**、idle timeout **25 秒**（`ProtocolConfig` の既定を双方に適用）。NAT のマッピング保持より短く維持し、応答の途絶えた経路を検知する |
+| 同時ストリーム数 | 受信側が許可する数: 双方向 **16**、単方向 **2**（うち 1 本は認証完了通知用、§2.4） |
+| フロー制御ウィンドウ | 接続受信 **1 MiB**、ストリーム受信 **256 KiB**、接続送信 **1 MiB** |
+| UDP ソケット | **1 プロセス 1 UDP ソケットを共有**（Signaling 接続・Peer 接続・hole punch が同一の外部ポート）。`MuxSocket` で QUIC とプローブを振り分ける（nat-traversal.md §7）。QUIC の grease bit は広告しない（`grease_quic_bit(false)`） |
+
+時間・上限はすべて設定可能（`PeerEndpointConfig::with_transport_config` / `with_accept_config`、`ProtocolConfig`）。
+
+### 2.4 接続の認証完了・重複解決・失効
+
+**相互認証の完了通知。** quinn はダイヤラー側の `Connecting` を、リスナーがクライアント証明書を検証し終える前に完了させる。このためサーバーは、クライアントの検証（チェーン・許可リスト・重複選択）が済んだ時点で、サーバー発の**空の単方向ストリームを FIN で閉じる**。クライアントはこの FIN を受信してから接続を利用可能とする（`connect` 内の `accept_uni().await?.read_to_end(0)`）。このため単方向ストリームの受信枠を 1 本予約する（`max_concurrent_uni_streams` は 1 以上が必須で、既定 2）。アプリケーションに公開されるのは双方向ストリームのみ。完了通知が来なければ、ハンドシェイク期限でダイヤルは失敗する。
+
+**重複接続の解決。** 同一 (NodeId, ALPN) の認証済み接続は、エンドポイントごとに 1 本に収束させる。双方が TLS exporter（ラベル `EXPORTER-qorynth-p2p/1-duplicate`、32 バイト）を取り出して比較し、**値の大きい接続を残し**、他方をアプリケーションエラーコード **`0x100`**（`DUPLICATE_CONNECTION_CODE`）で閉じる。exporter 値は両端で同じなので、同時ダイヤルでも双方が同じ接続を選ぶ。(NodeId, ALPN) をキーにするため、Signal 接続が P2P 接続を追い出すことはない。
+
+**失効。** 失効を適用する側は、`PeerEndpointConfig::set_members` でメンバー一覧を差し替え（設定の複製・バインド済みエンドポイントで共有）、続けて各エンドポイントで `PeerEndpoint::revoke(peer_id, code)` を呼ぶ。`set_members` により新規接続は、ダイヤル前チェック・双方の証明書検証・接続登録のすべてで拒否される。`revoke` はその NodeId の既存接続（全 ALPN）を指定コードで閉じて登録を解除する。登録時はメンバーシップの読み取りロックを保持したまま登録するため、競合したハンドシェイクが `set_members` + `revoke` の後に登録されることはない。失効イベントの発行は上位層（フェーズ2）の責務で、フェーズ1 は API のみ提供する。
 
 ---
 
@@ -128,19 +144,31 @@ Signaling は**信頼できない仲介者**として設計する。侵害・不
 
 ### 3.3 データモデル
 
-Peer レコード（論理構造）:
+メッセージ形式の完全な定義は [signaling-protocol.md](signaling-protocol.md)。ここでは構造と方針だけを示す。
+
+**Peer レコード**（`PeerRecordBody`。ノードが署名する）:
 
 | 項目 | 内容 |
 |---|---|
-| `node_id` | 証明書の公開鍵ハッシュ（§5.2） |
-| `role` | `node` / `seal` など。証明書の値と一致すること |
-| `seq` | ノードごとに単調増加する版番号。再起動で巻き戻らないよう永続化（またはブート識別子 + カウンタ）|
-| `candidates[]` | アドレス候補（種別: `host` / `reflexive` / `relay`、優先度、アドレス） |
-| `ttl` | 有効期間（例: 60 秒）。ハートビート（例: 15〜20 秒間隔）で更新 |
-| `signature` | ノード鍵による署名（`node_id`・`seq`・`candidates`・`ttl`・発行時刻を対象） |
+| `node_id` | 証明書 SPKI の SHA-256（§5.2）。署名鍵の SPKI から導出した値と一致すること |
+| `role` | `Node` / `Seal` / `Signal`（SAN URI との照合はフェーズ2） |
+| `seq` | ノードごとに単調増加する `u64`。`StateStore` が権限 `0600` のファイルに fsync つきで永続化し、再起動で巻き戻らない |
+| `candidates[]` | アドレス候補（種別 `Host` / `Reflexive` / `Relay`、scope、アドレス、優先度、観測した Signal の ID） |
+| `ttl_secs` | 有効期間（既定 60 秒）。ハートビート（既定 20 秒間隔）で更新 |
+| `tombstone` | `true` なら登録解除・失効を表すトゥームストーン |
 
-- **状態の正本はノード**であり、Signaling は受け取った署名つきレコードを保持する**ソフトステート**。全 Signaling が消失しても、ノードがハートビートで再登録すれば復元する。
-- 接続仲介（Connect 要求）は一時データ（有効期限 30 秒程度）で永続化しない。
+レコードは `SignedRecord { body, spki, signature }` で運ばれる。署名は ECDSA P-256 / SHA-256（DER）で、対象は `"qorynth/peer-record/v1" || 0x00 || body`（`body` は postcard バイト列そのもの）。受信側は署名と、SPKI から導出した NodeId と `node_id` の一致を検証する。
+
+**Signal が受け取る要求とその応答**（要求 = 1 本の双方向ストリーム、push = 購読ストリーム）:
+
+- `ClientMsg`: `Register` / `Lookup` / `Connect` / `Accept` / `Observe` / `Subscribe`
+- `ServerMsg`: `Registered` / `Record` / `Observed` / `Acknowledged` / `Rejected` / `IncomingConnect` / `IncomingAccept`
+
+要求ごとに新しい双方向ストリームを開き、1 フレームの要求を送って FIN し、同じストリームで 1 フレームの応答を受ける。`Subscribe` だけは例外で、ストリームを開いたまま Signal が `Acknowledged` を返し、以後、そのノード宛の `IncomingConnect` / `IncomingAccept` を同じストリームへ push し続ける（ノードごとに購読は 1 つ。新しい購読が古いものを置き換える）。Signal は、`Register` のレコード `node_id` と `Connect` / `Accept` の `from` が mTLS で認証された接続の NodeId と一致することを要求する。
+
+- **状態の正本はノード**であり、Signaling は受け取った署名つきレコードを保持する**ソフトステート**（メモリのみ）。全 Signaling が消失しても、ノードがハートビートで再登録すれば復元する。
+- レコードの寿命は**受信時刻**を起点とし、`min(ttl_secs, record_ttl)` に切り詰める。トゥームストーンは `ttl_secs` に関わらず `record_ttl × 5`（既定 300 秒）保持する（古い署名つきレコードの再送による復活を防ぐため）。
+- 接続仲介（Connect / Accept）は一時データ（有効期限 30 秒）で永続化しない。
 - 承認関連の永続状態は Signaling に置かない（承認サービス側。フェーズ3）。
 
 ### 3.4 冗長構成: 3 台対等レプリカ
@@ -160,12 +188,29 @@ Peer レコード（論理構造）:
 | 項目 | 設計 |
 |---|---|
 | クライアント | 各ノード / `seal` は**全 Signaling（3 台）に長期接続**し、それぞれへ登録する。最低 1 台に到達できれば動作する |
-| 同期 | 受信したレコードを他の Signaling へ即時プッシュ（署名検証つき）。さらに 10〜30 秒周期で `(node_id, seq)` のダイジェストを交換するアンチエントロピーを実施 |
-| 競合解決 | `node_id` ごとに `seq` が大きい方を採用（LWW）。レコードは署名つきなので Signaling による改ざん・捏造は不可。ノードは自分の `node_id` のレコードしか発行できない |
-| 削除 | 登録解除・失効はトゥームストーン（`seq` つき）で伝播。TTL 切れでも自然消滅 |
-| 接続仲介の転送 | 対象ノードが別の Signaling にしか接続していない場合、受け付けた Signaling が同期メッシュ経由で転送 |
+| 同期 | 実装済み。下記「同期の実装」 |
+| 競合解決 | `node_id` ごとに `seq` が大きい方を採用（LWW）。同一 `seq` で本文が異なる場合は、本文バイト列の SHA-256 が大きい方を採用し、全 Signal が同じ結果に収束する。レコードは署名つきなので Signaling による改ざん・捏造は不可。ノードは自分の `node_id` のレコードしか発行できない |
+| 削除 | 登録解除・失効はトゥームストーン（`seq` つき）で伝播。`seq` の跳躍上限（§「同期の実装」）はトゥームストーンに適用しない。TTL 切れでも自然消滅 |
+| 接続仲介の転送 | 対象ノードが別の Signaling にしか購読していない場合、受け付けた Signaling が同期メッシュ経由で転送（ベストエフォート。下記） |
 | 配置 | 別障害ドメイン（別ホスト、可能なら別拠点）に置く。**公開到達可能なアドレスが必要**（rendezvous のため） |
-| 発見 | ノード設定に 3 台のアドレスと CA ルートを保持（`qorynth` CLI で配布）。名前解決は複数 A / SRV を許可し、全台と接続を試みる |
+| 発見 | ノード設定に 3 台のアドレス・NodeId と CA ルートを保持（`qorynth` CLI で配布）。実装の `SignalSet` は各 Signal を NodeId で固定して並行に接続する（名前解決・SRV は未実装） |
+
+**同期の実装**（`qorynth-signal/src/sync.rs`）:
+
+| 項目 | 実装 |
+|---|---|
+| リンク | 2 台の Signal 間で **NodeId の小さい方がダイヤル**し、大きい方は受け付けるだけ（同時ダイヤルは起きない）。ALPN `qorynth-signal-sync/1`、**1 本の双方向ストリーム**に `SyncMsg` を双方向でフレーミングして流す。切断時は 100 ms から 2 倍ずつ最大 5 秒の待ちで再ダイヤル |
+| sync ピアの許可 | 設定した Signal ピアの NodeId だけが同期接続を張れる。それ以外は mTLS を通っても `0x202` で閉じる。同期未設定の Signal は `signal-sync` を閉じる |
+| 即時 Push | `Register` でストアが変わった（`Accepted`、または同一 `seq` 競合で入力側が勝った）レコードだけを他の全 Signal へ `Records` で送る |
+| ダイジェスト | リンク確立直後と **15 秒**ごとに、`(NodeId, seq, 本文ハッシュ)` の `Digest` を送る（1 メッセージ 64 件まで）。受信側は `(seq, ハッシュ)` を比較し、自分が新しい項目は `Records` で送り、相手が新しい項目・自分にない項目は `Want` で要求する。`Want` には `Records` で答える |
+| 再配信 | 同期で受け取ったレコードは、ストアが変わったもの（`Accepted` / 競合勝ち）だけを送信元以外へ再配信する。重複や負けは再配信しないので、メッシュを巡回しても止まる |
+| 検証 | 同期で受け取ったレコードも、ノードからの `Register` と同じ `RecordStore::apply`（署名・SPKI と NodeId の一致・`seq` 規則・TTL）を通す。拒否されたものは捨てる。Signal はレコードを改変も保証もしない |
+| `seq` 規則 | 小さい `seq` は `Stale`。同一 `seq` で同じハッシュは `Duplicate`（TTL を延長しない）。同一 `seq` で異なる本文は大きいハッシュが勝つ。大きい `seq` は採用するが、現行 `seq` から **100000** を超えて跳ぶ通常レコードは `Rejected`（トゥームストーンは除外） |
+| 接続仲介の転送 | ローカルに購読者がいなければ、`ForwardConnect` / `ForwardAccept` を全リンクへ送る。受け取った Signal は署名を検証し、対象ノードの購読者がいればそこへ push する。転送を 1 本以上のリンクのキューに積めれば要求元には `Acknowledged`、そうでなければ `Rejected`。**ベストエフォート**: 転送先での配信成否は要求元に伝わらず、キュー満杯や購読なしで黙って捨てられる（`ForwardConnect` を受けた Signal は有効期限を自分で付け直す） |
+| キュー | リンクごとの送信キュー 256。溢れたメッセージは捨て、次のダイジェストが修復する（Connect / Accept の転送は修復されず、要求側の再試行に頼る） |
+| 運用操作 | `SyncControl::pause` / `resume` でリンクを閉じる・再開する（運用・テスト用。ノードへのサービスは継続） |
+
+**収束の検証。** `qorynth-signal/tests/sync.rs`: 1 台に登録したレコードが他の 2 台へ届くこと、全リンクを止めて別々に更新した 3 台が再開後に収束すること、偽造・改ざんされたレコードを sync ピアから受けても拒否されること、別の Signal に購読しているノードへ Connect / Accept が転送されること。`tests/cluster.rs`: 1 台停止後も登録・参照が続くこと、同一 `seq` の競合が全 Signal で同じ結果になること。
 
 **Raft を使わない理由:**
 
@@ -176,23 +221,27 @@ Peer レコード（論理構造）:
 **既知の限界:**
 
 - パーティション中は、Signaling ごとに見える Peer が異なる（古い候補が残りうる）。ノードが全 Signaling に登録するため実害は小さく、収束後に解消する。
-- 失効情報は Signaling では**ベストエフォート**。失効ノードの登録を 100% 防ぐ必要はなく（データ経路の mTLS とメンバーシップ照合が防ぐ）、Signaling は証明書チェーン検証・レート制限で濫用を抑える。
+- 失効情報は Signaling では**ベストエフォート**。失効ノードの登録を 100% 防ぐ必要はなく（データ経路の mTLS とメンバーシップ照合が防ぐ）、Signaling は証明書チェーン検証・メンバーシップ照合（mTLS）・ノードごとのレート制限（10 秒に 50 要求）で濫用を抑える。
+- Connect / Accept の転送はベストエフォートで、配信保証・順序保証がない。`Acknowledged` を受け取っても相手に届いたとは限らないので、ノードは Accept を待つ期限（30 秒）で失敗を検出して再試行する。
+- Signal 間の同期リンクは許可リスト制で、Signal ピア同士は互いのレコードを信頼しないが、**配信の可否は握れる**（黙って捨てる、遅延させる）。署名があるため捏造はできず、影響は可用性に限られる。
 
 ### 3.5 状態保存
 
 | 状態 | 保存先 | 失った場合 |
 |---|---|---|
-| Peer レコード | メモリ + 任意のローカル永続キャッシュ（再起動後のウォームスタート用） | ノードのハートビートで 1 周期以内に再構築 |
+| Peer レコード | メモリのみ（フェーズ1 実装。永続キャッシュは未実装） | ノードのハートビートで 1 周期以内に再構築、または他の Signal とのダイジェスト同期で復元 |
 | 接続仲介の一時データ | メモリのみ | 要求側が再試行 |
-| Signaling 間の同期位置 | 不要（毎回ダイジェスト比較） | 再同期 |
+| Signaling 間の同期位置 | 不要（15 秒ごとにダイジェスト比較） | 再同期 |
 | Signaling 自身のサーバー証明書・秘密鍵 | ディスク（権限制限） | 再発行（クラスタ CA） |
 | Signaling に置かないもの | 鍵 Share、承認の永続状態、メンバーシップの正本 | — |
 
 ノード側（`qorynth-node`）は次をローカルに永続化する（Signaling 全停止時の復旧に必要）:
 
 - 最後に成功した Peer のアドレス（last-known-good）
-- Raft メンバーシップ内の各 Peer の最終既知アドレス
-- 自身の `seq`
+- 各 Peer の既知アドレス（フェーズ2 では Raft メンバーシップ由来の最終既知アドレスを入れる）
+- 自身の `seq`（次の値を永続化してから返す。`StateStore::next_seq`）
+
+実装は `FileStateStore`（権限 `0600`、一時ファイルへ書いて fsync し rename。マジック `QST1`・スキーマ版・SHA-256 つき）。壊れたファイルはエラーとして報告し、黙って作り直さない（`seq` が戻ると Signal が新しいレコードを `Stale` として拒否するため）。
 
 ### 3.6 承認端末向け口の扱い（境界）
 
@@ -209,7 +258,7 @@ architecture.md §2.2 は承認端末が Signal 経由で承認を送るフロ�
 
 ### 4.1 方針
 
-- **外部 STUN サービスは使わない。** 観測アドレスは Signaling が QUIC 接続で見えた送信元として応答する（外部依存・情報流出の回避）。標準化の進む QUIC のアドレス観測拡張が使えるかは §8 で確認し、使えなければ Signaling 応答に独自フィールドで載せる。
+- **外部 STUN サービスは使わない。** 観測アドレスは Signaling が QUIC 接続で見えた送信元として応答する（外部依存・情報流出の回避）。実装は QUIC のアドレス観測拡張を使わず、`Observe` 要求への `Observed` 応答（Signal から見た接続の送信元アドレス）で返す。
 - ICE（RFC 8445）全体は実装せず、**候補の同時試行**と **QUIC ハンドシェイク自体を接続性チェックとして使う**簡易方式にする。
 - **QUIC の役割を決定的に決める**: `node_id` の小さい側を QUIC クライアント、大きい側をサーバーとする（同時接続の取り合いを避ける）。
 
@@ -222,7 +271,7 @@ architecture.md §2.2 は承認端末が Signal 経由で承認を送るフロ�
 | 3 | `reflexive`（観測アドレス） | Signaling の応答 | NAT 外側アドレス。hole punch に使う |
 | 4 | `relay` | relay（任意機能。§4.4） | 既定オフ |
 
-候補は 100〜250 ms 程度ずらして**並行に**試行し、mTLS まで成功した最初の経路を採用、残りは閉じる（Happy Eyeballs 型）。IPv4/IPv6 とも対象。
+候補は既定 150 ms（`probe_interval`）ずつずらして**並行に**試行し（既知アドレスは即時、host → reflexive → relay の順に各 150 ms 後）、mTLS まで成功した最初の経路を採用、残りは閉じる（Happy Eyeballs 型）。IPv4/IPv6 とも対象。
 
 ### 4.3 シナリオ別フロー
 
@@ -246,15 +295,16 @@ Signaling は B のアドレス更新確認にのみ使用。
 ```
 1. A, B: 各自、Signaling へ登録済み。観測アドレス(A*, B*)を保持。
 2. A ─(Connect: to=B, candidates=A*, nonce, 署名)─► Signaling ─(転送)─► B
-3. B: 署名・メンバーシップ・nonce を検証。B の候補(B*)を返す:
+3. B: 署名・宛先・メンバーシップ・nonce・有効期限を検証（検証に失敗した Connect には Accept もプローブも送らない）。B の候補(B*)を返す:
    B ─(Accept: candidates=B*, 署名)─► Signaling ─► A
 4. 同時プローブ開始（NAT に外向きマッピングを作らせる）
-   A → B*   B → A*   （小さな UDP パケットを 100〜250 ms 間隔で再送、上限 5〜10 秒）
+   A → B*   B → A*   （26 バイトのプローブを 150 ms 間隔で再送、上限 7 秒。セッション = Connect の nonce）
 5. 経路が開いたら QUIC ハンドシェイク（小さい node_id 側がクライアント）
    ◄── QUIC + mTLS（相手の node_id を証明書で確認）──►
 6. 成功したら Signaling は不要。以後は直接接続のみ（Signaling が止まっても継続）。
 ```
 
+- 実装（`qorynth-node/src/puncher.rs`）は、まず既知アドレスへの直接ダイヤルを試み、失敗したときだけ Connect を送る。メッセージの詳細とシーケンスは [signaling-protocol.md](signaling-protocol.md) §7。同時に互いを要求した場合は NodeId の小さい側の Connect を採用する。
 - プローブ・Initial を同一 UDP ソケットから送るため、手順1で観測したマッピングが維持される。
 - NAT の分類は RFC 4787（マッピング／フィルタリング挙動）の用語で整理。**エンドポイント非依存マッピング**の NAT なら成功しやすい。
 
@@ -294,7 +344,7 @@ relay の要否は、フェーズ1 の実環境（各ノードの NAT 種別）�
 
 接続は双方向の mTLS で、次の 3 点を**すべて**確認する。
 
-1. **証明書チェーン**: クラスタ CA（フェーズ2 の自己署名 CA）へ検証できること。
+1. **証明書チェーン**: クラスタ CA（フェーズ2 の自己署名 CA）へ検証できること。リーフ証明書の鍵と TLS の CertificateVerify は ECDSA P-256 に固定するが、**チェーン内の署名アルゴリズムは P-256 に限定しない**。検証は rustls の WebPKI（ring プロバイダ）が対応するアルゴリズムで行い、どのアルゴリズムでチェーンを発行するかはクラスタ CA の発行ポリシーで管理する（フェーズ2）。
 2. **接続先の一致**: dial 時に期待する `node_id`（証明書公開鍵のハッシュ）を指定し、相手の証明書がそれと一致すること。DNS 名や Signaling が返したフィンガープリントは信頼根拠にしない。
 3. **メンバーシップ照合**: ノード同士の接続では、`node_id` が現在の Raft メンバーシップに含まれ、失効していないこと。`seal` 等の非メンバーは、メンバーシップとは別の許可リスト（ロールつき）で照合する。
 
@@ -434,37 +484,33 @@ QUIC + mTLS                ≈ 2 × RTT_AB + TPM 署名
 
 ### 8.1 QUIC ライブラリ
 
-言語が未決定（architecture.md §5: Go / Rust / Kotlin）のため、ライブラリは言語とセットで選定する。以下は候補であり、**成熟度・保守状況・監査状況・ライセンスは選定時に要確認**。
+**決定済み: Rust、`quinn` 0.11 + `rustls` 0.23（ring プロバイダ）**（tech-stack.md §5・§8-1。2026-11-22 のスパイクで確定）。`s2n-quic` / `quiche` は、ソケット共有などで quinn が要件を満たせない場合の代替として tech-stack.md §7 R4 に残すが、フェーズ1 の実装では不要だった。
 
-| 言語 | 候補 | 備考 |
-|---|---|---|
-| Rust | `quinn`、`s2n-quic`、`quiche` | QUIC・hole punching・relay を統合した実装（例: iroh）が参考になる。ただし本設計の認証モデルと同一ではない |
-| Go | `quic-go` | 広く使われている。TLS 設定の柔軟性は高い |
-| C / C++ | `ngtcp2`、`msquic` | 他言語バインディング経由の利用が多い |
-| JVM | `netty-incubator-codec-quic` 等 | 成熟度に注意 |
+**評価基準と結果:**
 
-**必須の確認項目（評価基準）:**
-
-- カスタム証明書検証（`node_id` 固定、SAN URI 検証、メンバーシップ照合のフック）
-- **TPM / PKCS#11 経由のカスタム署名**（鍵をエクスポートせずに TLS 署名できるか）
-- 0-RTT の無効化（サーバー側）
-- 1 ソケットで複数接続と任意のタイミングでの Initial 送信（hole punch のため）
-- 接続維持中のパス検証・Connection Migration
-- ALPN 別の接続・接続ごとのアイドル/キープアライブ制御
-- 観測アドレス拡張・NAT 越え拡張のサポート状況（標準化状況は要確認）
-- ハイブリッド PQ 鍵交換への対応
-- 接続の強制切断 API（失効時）
+| 確認項目 | 結果 |
+|---|---|
+| カスタム証明書検証（`node_id` 固定、メンバーシップ照合のフック） | 達成。ダイヤルごとに期待 NodeId を束縛した verifier を作り、サーバー側は許可リストで照合する（`peer_tls.rs`）。SAN URI 検証はフェーズ2 |
+| TPM 経由のカスタム署名 | 達成。`qorynth-tpm` が `rustls::sign::Signer` として TPM 内の非エクスポート P-256 鍵で署名（tech-stack.md §8-1 S2）。ノードの TLS 鍵として組み込む統合はフェーズ2 |
+| 0-RTT の無効化 | 達成（§2.3） |
+| 1 ソケットで複数接続・任意のタイミングでの Initial 送信 | 達成。`AsyncUdpSocket` 実装の `MuxSocket` で QUIC とプローブを共有（nat-traversal.md §7）。一つのソケットに quinn のエンドポイントは 1 つ |
+| ALPN 別の接続・接続ごとのアイドル/キープアライブ制御 | 達成（§2.3） |
+| 接続の強制切断 API（失効時） | 達成（`revoke` / `close_revoked`、§2.4） |
+| 接続維持中のパス検証・Connection Migration | quinn 既定の挙動に依存。専用の検証は未実施 |
+| 観測アドレス拡張・NAT 越え拡張 | 使用しない。観測アドレスは Signal の `Observe` で返し、hole punch は自前のプローブ（nat-traversal.md §4） |
+| ハイブリッド PQ 鍵交換 | 未対応・未検証（rustls の対応状況は採用時に確認） |
 
 ### 8.2 Signaling 実装
 
 | 課題 | 状況 |
 |---|---|
-| Signaling↔Signaling プロトコルの正式定義（メッセージ形式・ダイジェスト形式） | architecture.md の「要設計」を本書 §3.4 の方針で埋めた。メッセージ定義は実装時 |
+| Signaling↔Signaling プロトコルの正式定義（メッセージ形式・ダイジェスト形式） | 定義・実装済み（`SyncMsg`。[signaling-protocol.md](signaling-protocol.md)） |
 | NAT 越えのドラフト仕様の追従 | QUIC 上の NAT 越え・アドレス観測は IETF でドラフト段階の提案がある（執筆時点の知識。**現状は未確認**）。採用可否は実装着手時に再確認 |
 | relay の要否 | フェーズ1 の実機検証で判断（§4.4） |
 | 承認端末向けの口の設計 | フェーズ3 |
 | Signaling のデプロイ（k8s 等）・公開 IP・DDoS 対策 | 運用設計で決定 |
-| レート制限値・TTL・ハートビートなどの具体値 | プロトタイプ計測後に確定 |
+| レート制限値・TTL・ハートビートなどの具体値 | 既定値は実装済み（phase1-decisions.md）。実環境での計測による調整は未了 |
+| Signal の永続キャッシュ・Connect/Accept の配信保証 | 未実装（§3.4 の既知の限界）。必要性は実環境の運用を見て判断 |
 | mDNS / DNS-SD の使用範囲 | 開発・検証用に限定し、本番は Signaling と静的設定を基本とする案。確定は未了 |
 
 ### 8.3 認証基盤
@@ -487,7 +533,7 @@ QUIC + mTLS                ≈ 2 × RTT_AB + TPM 署名
 | 全 Signaling 停止 + 全台再起動時の承認経路 | §6.4。フェーズ3で確定 |
 | UDP が遮断される拠点向けの TCP+TLS フォールバック | 到達可能アドレスがある場合のみ。採否は実環境の要望次第 |
 | QUIC の性能計測（接続確立、再接続、hole punch 成功率） | フェーズ1 のプロトタイプで計測し、本書 §7 を更新 |
-| 他資料との整合 | 本書の ALPN・Signaling 設計に合わせ、architecture.md §3 の「Signal ↔ Signal: 要設計」を更新する（本書では既存資料を編集していない） |
+| 他資料との整合 | フェーズ1 の実装に合わせて architecture.md・nat-traversal.md・development-plan.md・tech-stack.md・phase1-decisions.md を更新済み |
 
 ---
 

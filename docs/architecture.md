@@ -50,10 +50,11 @@ P2P接続確立のための制御経路。3台構成で冗長化。
 - NAT Traversal（接続補助）
 - 接続シグナリング
 
-**設計判断が必要:**
-- WebRTC DataChannel利用か
-- 独自のQUICベースプロトコルか
-- STUN/TURNの活用範囲
+**決定事項（フェーズ1で実装済み）:**
+- 独自のQUICベースプロトコル（TLS 1.3 + mTLS、ALPN `qorynth-signal/1`）。WebRTC DataChannel は採用しない（p2p-transport.md §2.2）
+- 外部STUNは使わない。観測アドレスはSignalが接続の送信元として応答する（`Observe`）
+- relay / TURN は既定オフ。要否は実環境のNAT調査後に判断する（nat-traversal.md §6）
+- 3台の対等レプリカ（署名つきLWWの同期）。詳細は [signaling-protocol.md](signaling-protocol.md)
 
 ### 1.4 `qorynth-approval`（承認サービス）
 
@@ -122,17 +123,18 @@ LOCKED状態になるか？ → ACTIVE維持か？
 
 | 経路 | プロトコル | 暗号化 | 認証 |
 |---|---|---|---|
-| qorynth-node ↔ qorynth-node | QUIC | TLS 1.3 | mTLS + TPM |
+| qorynth-node ↔ qorynth-node | QUIC（ALPN `qorynth-p2p/1`） | TLS 1.3 | mTLS + TPM（TPM 署名の TLS 統合はフェーズ2） |
+| qorynth-node ↔ Signal | QUIC（ALPN `qorynth-signal/1`、[signaling-protocol.md](signaling-protocol.md)） | TLS 1.3 | mTLS |
 | qorynth-node ↔ qorynth-seal | QUIC | TLS 1.3 | mTLS |
 | qorynth-seal ↔ OpenBao | HTTP/2 | TLS 1.3 | — |
 | 承認端末 ↔ Signal | HTTPS/WSS | TLS 1.3 | WebAuthn/Passkey |
-| Signal ↔ Signal | QUIC（ALPN `qorynth-signal-sync/1`、署名つきレコードの同期）(p2p-transport.md と整合) | TLS 1.3 | mTLS |
+| Signal ↔ Signal | QUIC（ALPN `qorynth-signal-sync/1`、署名つきレコードの同期。実装済み） | TLS 1.3 | mTLS + 同期ピア許可リスト |
 
 **Signal 構成 (p2p-transport.md と整合):**
 
 - 3台の対等レプリカ構成。リーダーなしで **Raft は採用しない**（起動時の循環依存の回避と、1台でも動作可能な可用性のため）。クライアントは全 Signal に接続して登録し、Signal 間は署名つき LWW（`seq` 比較）で収束させる。
 - 1台停止しても、残りの Signal で接続確立（登録・仲介）を継続できる。
-- 接続先共有情報は永続化し、再起動後も継続する。ノードは last-known-good アドレス・Raft 既知 Peer アドレス・自身の `seq` をローカルに永続化し、Signal は Peer レコードを任意のローカル永続キャッシュ（ウォームスタート用）として保持する。
+- ノードは last-known-good アドレス・既知 Peer アドレス・自身の `seq` をローカルに永続化する（`FileStateStore`）。Signal は Peer レコードをメモリのみで保持するソフトステートとし（フェーズ1 実装。永続キャッシュは未実装）、再起動後はノードのハートビートと他 Signal との同期で復元する。
 
 ## 4. 既知の設計課題
 
@@ -143,7 +145,7 @@ LOCKED状態になるか？ → ACTIVE維持か？
 | ノード再起動時の状態遷移 | node | 中 |
 | 盗難ノードの検知・失効 | 全体 | 中 |
 | 鍵Shareのバックアップ/復旧 | 全体 | 中 |
-| NAT Traversal戦略 | signal | 低 |
+| NAT Traversal戦略（方針・実装は完了。relay の要否は実環境調査後） | signal | 低 |
 
 ## 5. 技術スタック候補
 

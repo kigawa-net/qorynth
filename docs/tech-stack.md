@@ -221,6 +221,15 @@ QUIC・TPM・メモリ消去の 3 要件（T1・T4・T6）が同時に弱く、�
 
    **判定**　S1〜S3 で言語決定の確定条件をすべて満たしたため、Go への切替は不要。**Rust 継続を確定**する。S2 の `swtpm` 実行環境（TCTI 環境変数、Docker の `swtpm`）と `tss-esapi` 用の `libtss2` 4.1.3 のビルド手順は開発環境の運用メモに残す。
 
+   **フェーズ1（T1〜T5）の実装結果。** 上のスパイクを実装へ発展させた結果。数値はテスト・実装の設定値から読み取れるものだけを書く（実環境の計測値ではない）。
+
+   - **TLS 1.3 / 0-RTT（T1）。** TLS 1.3 のみ、CertificateVerify は ECDSA P-256 に固定。0-RTT・セッション再開とも無効。3 ノードの全ペアで mTLS 接続とデータ交換を確認（`node/tests/p2p.rs`）。クラスタ CA の検証、期待 NodeId の固定、メンバーシップ照合の三つがすべて必要で、同じ CA の非メンバーや想定外のサーバーは拒否される。重複接続は TLS exporter の比較で 1 本に収束し、失効は `set_members` + `revoke`。
+   - **TPM 署名（T1・スパイク S2）。** `qorynth-tpm` が `rustls::sign::Signer` として TPM 内の P-256 鍵で署名する（`swtpm` 上で署名遅延 avg 約 0.59 ms、上記 S2）。TPM 鍵をノードの TLS・レコード署名に組み込む統合はフェーズ2（フェーズ1 のノードは `RingSigner` を使う）。
+   - **ソケット共有（T3）。** `MuxSocket` が 1 つの UDP ソケットを quinn とプローブで共有する（先頭バイトの固定ビットで振り分け。`grease_quic_bit(false)` が前提）。プローブは session 未登録に無応答、既定 50/s、応答は要求と同じ 26 バイト。quiche / s2n-quic への切替は不要だった。
+   - **Signaling 3 台（T4）。** 3 台の対等な Signal に 3 ノードが全台接続し、登録・参照・Connect / Accept の中継を行う。1 台を落としても登録・参照が続くことを確認（`signal/tests/cluster.rs`）。偽造・なりすましの Register は拒否され、ノードごとのレート制限（既定は 10 秒に 50 要求）を超えた要求は接続を維持したまま `Rejected` になる（テストは上限 5 で検証）。
+   - **同期の収束（T5）。** 即時 Push と 15 秒ごとのダイジェストで収束する。リンクを止めて別々に更新した 3 台が再開後に同じ状態へ収束し、同一 `seq` の競合は全台で同じ結果になる。偽造・改ざんレコードは sync ピアから受けても拒否される（`signal/tests/sync.rs`）。Connect / Accept の転送はベストエフォート。
+   - **SimNat 検証（T3）。** `qorynth-testkit` の `SimNat`（EIM/ADM/APDM、rebind、flush、損失、遅延、`tokio::time` の pause）上で、制限コーン・ポート制限コーン同士の Signal 経由 hole punch、対称 NAT の分類（`SymmetricNatSuspected`）、**3 ノード × 3 Signal の全 3 ペア相互接続**を確認（`node/tests/punch.rs`）。実環境の NAT 種別調査・成功率・確立時間は未計測。
+
 2. **チームの Rust 経験・体制の確認**【要確認】。経験者がいない場合の学習計画・外部レビュー体制。
 3. **ライブラリの Web 裏取り: 完了（2026-11-17）**。crates.io API と docs.rs による今回の確認対象の存在・維持状況・主要 API の確認結果を本書に反映済み。対象外の Go / Kotlin・iroh と、監査状況など未解消の【要確認】は残す。採用時の依存固定と実環境検証はフェーズ1で行う。
 4. **暗号プロバイダ（`aws-lc-rs` vs `ring`）の選択**、FIPS 要件の有無【要確認】。

@@ -7,13 +7,13 @@
 **目標:** 3ノード間のP2P接続確立とSignalingサービスの冗長化
 
 **タスク:**
-- [ ] プロトタイピング: QUICベースのP2P接続
-- [ ] Peer Discovery メカニズム（DNS-SD, mDNS, またはSignaling経由）
-- [ ] NAT Traversal（hole punching。外部 STUN 不使用・ICE 非採用・relay/TURN 既定オフ。詳細は [nat-traversal.md](nat-traversal.md)）
-- [ ] Signalingサーバーの実装（3ノード冗長化）
-- [ ] Signaling間の状態同期
+- [x] プロトタイピング: QUICベースのP2P接続（T1）— `qorynth-transport`（`PeerEndpoint`、mTLS verifier）、`qorynth-proto`（ID・署名・フレーミング）、`qorynth-tpm`（TPM 署名）
+- [x] Peer Discovery メカニズム（Signaling 経由。mDNS / DNS-SD は実装せず。T2）— `qorynth-node`（`discovery.rs`、`connector.rs`、`candidates.rs`、`state_store.rs`）
+- [x] NAT Traversal（hole punching。外部 STUN 不使用・ICE 非採用・relay/TURN 既定オフ。詳細は [nat-traversal.md](nat-traversal.md)。T3）— `qorynth-transport`（`mux.rs`）、`qorynth-node`（`puncher.rs`）、`qorynth-testkit`（`SimNat`）
+- [x] Signalingサーバーの実装（3ノード冗長化。T4）— `qorynth-signal`（`server.rs`、`registry.rs`、`rate_limit.rs`、`subscribers.rs`）、`qorynth-node`（`signal_client.rs`）。プロトコルは [signaling-protocol.md](signaling-protocol.md)
+- [x] Signaling間の状態同期（T5）— `qorynth-signal`（`sync.rs`）
 
-**検証:** 3ノードがNAT越しに相互接続できることを確認
+**検証:** SimNat 上で 3 ノード × 3 Signal の全 3 ペア相互接続を確認済み（`node/tests/punch.rs`）。実環境の NAT 種別調査と relay 要否判断は未了
 
 ### フェーズ2: ノード認証・メンバーシップ管理
 
@@ -91,11 +91,11 @@
 
 | 項目 | 決定時期 | 依存 |
 |---|---|---|
-| 言語・技術スタック | フェーズ1前 | 全体 |
+| 言語・技術スタック | フェーズ1前（決定済み: Rust、2026-11-22。tech-stack.md） | 全体 |
 | 閾値暗号プロトコル | フェーズ5前 | フェーズ4以降の設計に先行 |
 | OpenBao連携方式 | フェーズ6前 | フェーズ5と並行して決定 |
 | HSM実装（既製/TPM） | フェーズ5前 | 閾値暗号と連動 |
-| NAT Traversal戦略 | フェーズ1内 | P2P実装と並行 |
+| NAT Traversal戦略 | フェーズ1内（方針と実装は完了。relay の要否は実環境調査後） | P2P実装と並行 |
 
 ## 初回リリースの範囲（MVP）
 
