@@ -1,0 +1,15 @@
+[package]
+name = "qorynth-testkit"
+edition.workspace = true
+publish = false
+description = "Development-only simulated network and NAT for Qorynth tests"
+
+[dependencies]
+quinn = { workspace = true }
+rand.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+
+[dev-dependencies]
+qorynth-proto.workspace = true
+qorynth-transport = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time", "net"] }
