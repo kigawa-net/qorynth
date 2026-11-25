@@ -1,6 +1,6 @@
 use std::{
     collections::HashSet,
-    sync::{Arc, PoisonError, RwLock, RwLockReadGuard},
+    sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard},
     time::{Duration, Instant},
 };
 
@@ -22,13 +22,43 @@ use crate::{ALPN_PROTOCOL, PeerId, TransportError};
 
 const PEER_SIGNATURE: SignatureScheme = SignatureScheme::ECDSA_NISTP256_SHA256;
 
+pub(crate) type DialRejection = Arc<Mutex<Option<TransportError>>>;
+
+/// Resource limits and address validation for incoming QUIC attempts.
+#[derive(Clone, Debug)]
+pub struct PeerAcceptConfig {
+    /// Maximum number of admitted handshakes, including results awaiting collection.
+    pub max_concurrent_handshakes: usize,
+    /// Maximum number of incoming attempts Quinn can queue before admission.
+    pub max_incoming: usize,
+    /// Bytes Quinn can buffer per queued attempt beyond its first packet.
+    pub incoming_buffer_size: u64,
+    /// Bytes Quinn can buffer across all queued attempts beyond their first packets.
+    pub incoming_buffer_size_total: u64,
+    /// Require Retry for an attempt whose source address has yet to be validated.
+    pub retry_unvalidated: bool,
+}
+
+impl Default for PeerAcceptConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_handshakes: 32,
+            max_incoming: 64,
+            incoming_buffer_size: 16 * 1024,
+            incoming_buffer_size_total: 1024 * 1024,
+            // Spend a round trip verifying reachability before allocating TLS state.
+            retry_unvalidated: true,
+        }
+    }
+}
+
 /// QUIC liveness and flow-control limits for both incoming and outgoing connections.
 #[derive(Clone, Debug)]
 pub struct PeerTransportConfig {
     pub keep_alive: Duration,
     pub idle_timeout: Duration,
     pub max_concurrent_bidi_streams: u32,
-    /// Incoming unidirectional streams, including the authentication confirmation.
+    /// Incoming unidirectional streams. The dialer reserves one for authentication confirmation.
     pub max_concurrent_uni_streams: u32,
     pub receive_window: VarInt,
     pub stream_receive_window: VarInt,
@@ -99,6 +129,7 @@ pub struct PeerEndpointConfig {
     provider: Arc<CryptoProvider>,
     members: Arc<RwLock<HashSet<PeerId>>>,
     transport: Arc<TransportConfig>,
+    pub(crate) accept: PeerAcceptConfig,
     pub(crate) local_peer_id: PeerId,
     pub(crate) handshake_timeout: Duration,
 }
@@ -129,6 +160,7 @@ impl PeerEndpointConfig {
             provider,
             members: Arc::new(RwLock::new(members.into_iter().collect())),
             transport: PeerTransportConfig::default().build()?,
+            accept: PeerAcceptConfig::default(),
             local_peer_id,
             handshake_timeout,
         })
@@ -155,11 +187,39 @@ impl PeerEndpointConfig {
         Ok(self)
     }
 
+    /// Set incoming admission and Retry policy for endpoints subsequently bound with this config.
+    pub fn with_accept_config(mut self, accept: PeerAcceptConfig) -> Result<Self, TransportError> {
+        if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&accept.max_concurrent_handshakes) {
+            return Err(TransportError::InvalidTransportConfig(
+                "concurrent handshake limit is outside the supported range",
+            ));
+        }
+        if accept.max_incoming == 0 {
+            return Err(TransportError::InvalidTransportConfig(
+                "incoming attempt limit must be nonzero",
+            ));
+        }
+        self.accept = accept;
+        Ok(self)
+    }
+
     pub(crate) fn read_members(&self) -> RwLockReadGuard<'_, HashSet<PeerId>> {
         self.members.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn server_config(&self) -> Result<quinn::ServerConfig, TransportError> {
+        let tls = self.server_tls_config()?;
+        let mut config =
+            quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
+        config
+            .transport_config(self.transport.clone())
+            .max_incoming(self.accept.max_incoming)
+            .incoming_buffer_size(self.accept.incoming_buffer_size)
+            .incoming_buffer_size_total(self.accept.incoming_buffer_size_total);
+        Ok(config)
+    }
+
+    pub(crate) fn server_tls_config(&self) -> Result<rustls::ServerConfig, TransportError> {
         let webpki =
             WebPkiClientVerifier::builder_with_provider(self.roots.clone(), self.provider.clone())
                 .build()?;
@@ -176,16 +236,25 @@ impl PeerEndpointConfig {
         tls.send_tls13_tickets = 0;
         tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
 
-        let mut config =
-            quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
-        config.transport_config(self.transport.clone());
-        Ok(config)
+        Ok(tls)
     }
 
     pub(crate) fn client_config(
         &self,
         expected_peer: PeerId,
+        rejection: DialRejection,
     ) -> Result<quinn::ClientConfig, TransportError> {
+        let tls = self.client_tls_config(expected_peer, rejection)?;
+        let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
+        config.transport_config(self.transport.clone());
+        Ok(config)
+    }
+
+    pub(crate) fn client_tls_config(
+        &self,
+        expected_peer: PeerId,
+        rejection: DialRejection,
+    ) -> Result<rustls::ClientConfig, TransportError> {
         if !self.read_members().contains(&expected_peer) {
             return Err(TransportError::NotMember(expected_peer));
         }
@@ -194,6 +263,7 @@ impl PeerEndpointConfig {
             provider: self.provider.clone(),
             expected_peer,
             members: self.members.clone(),
+            rejection,
         };
         let mut tls = rustls::ClientConfig::builder_with_provider(self.provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -205,9 +275,7 @@ impl PeerEndpointConfig {
         tls.enable_early_data = false;
         tls.resumption = Resumption::disabled();
 
-        let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-        config.transport_config(self.transport.clone());
-        Ok(config)
+        Ok(tls)
     }
 }
 
@@ -236,7 +304,7 @@ impl ClientCertVerifier for MemberClientVerifier {
             .unwrap_or_else(PoisonError::into_inner)
             .contains(&peer_id)
         {
-            return Err(rejected_peer(TransportError::NotMember(peer_id)));
+            return Err(CertificateError::ApplicationVerificationFailure.into());
         }
         Ok(verified)
     }
@@ -271,17 +339,16 @@ struct ExpectedServerVerifier {
     provider: Arc<CryptoProvider>,
     expected_peer: PeerId,
     members: Arc<RwLock<HashSet<PeerId>>>,
+    rejection: DialRejection,
 }
 
-impl ServerCertVerifier for ExpectedServerVerifier {
-    fn verify_server_cert(
+impl ExpectedServerVerifier {
+    fn verify_identity(
         &self,
         cert: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
-        _: &ServerName<'_>,
-        _: &[u8],
         now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
+    ) -> Result<ServerCertVerified, TransportError> {
         let parsed = ParsedCertificate::try_from(cert)?;
         verify_server_cert_signed_by_trust_anchor(
             &parsed,
@@ -293,10 +360,10 @@ impl ServerCertVerifier for ExpectedServerVerifier {
         // The SPKI pin authenticates the expected peer independently of its UDP address.
         let actual = PeerId::from_spki(parsed.subject_public_key_info().as_ref());
         if actual != self.expected_peer {
-            return Err(rejected_peer(TransportError::UnexpectedPeer {
+            return Err(TransportError::UnexpectedPeer {
                 expected: self.expected_peer,
                 actual,
-            }));
+            });
         }
         if !self
             .members
@@ -304,9 +371,35 @@ impl ServerCertVerifier for ExpectedServerVerifier {
             .unwrap_or_else(PoisonError::into_inner)
             .contains(&actual)
         {
-            return Err(rejected_peer(TransportError::NotMember(actual)));
+            return Err(TransportError::NotMember(actual));
         }
         Ok(ServerCertVerified::assertion())
+    }
+
+    fn record_rejection(&self, error: TransportError) -> rustls::Error {
+        let alert = match &error {
+            TransportError::Tls(error) => error.clone(),
+            _ => CertificateError::ApplicationVerificationFailure.into(),
+        };
+        *self
+            .rejection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(error);
+        alert
+    }
+}
+
+impl ServerCertVerifier for ExpectedServerVerifier {
+    fn verify_server_cert(
+        &self,
+        cert: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        self.verify_identity(cert, intermediates, now)
+            .map_err(|error| self.record_rejection(error))
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -319,13 +412,16 @@ impl ServerCertVerifier for ExpectedServerVerifier {
         cert: &CertificateDer<'_>,
         signature: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        require_peer_signature(signature)?;
-        verify_tls13_signature(
-            message,
-            cert,
-            signature,
-            &self.provider.signature_verification_algorithms,
-        )
+        require_peer_signature(signature)
+            .and_then(|()| {
+                verify_tls13_signature(
+                    message,
+                    cert,
+                    signature,
+                    &self.provider.signature_verification_algorithms,
+                )
+            })
+            .map_err(|error| self.record_rejection(error.into()))
     }
 
     fn verify_tls12_signature(
@@ -345,8 +441,4 @@ fn require_peer_signature(signature: &DigitallySignedStruct) -> Result<(), rustl
         ));
     }
     Ok(())
-}
-
-fn rejected_peer(error: TransportError) -> rustls::Error {
-    CertificateError::Other(rustls::OtherError(Arc::new(error))).into()
 }

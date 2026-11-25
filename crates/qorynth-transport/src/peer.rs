@@ -10,9 +10,15 @@ use quinn::crypto::rustls::{HandshakeData, NoInitialCipherSuite};
 use quinn::{AsyncUdpSocket, Endpoint, Runtime};
 use rustls::pki_types::CertificateDer;
 use thiserror::Error;
-use tokio::time::timeout;
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
+    time::timeout,
+};
 
-use crate::{ALPN_PROTOCOL, PeerEndpointConfig, PeerId, RecvStream, SendStream, VarInt};
+use crate::{
+    ALPN_PROTOCOL, PeerEndpointConfig, PeerId, RecvStream, SendStream, VarInt,
+    peer_tls::DialRejection,
+};
 
 /// QUIC application close code for a connection that lost duplicate selection.
 pub const DUPLICATE_CONNECTION_CODE: VarInt = VarInt::from_u32(0x100);
@@ -22,7 +28,12 @@ struct RegisteredConnection {
     connection: quinn::Connection,
 }
 
+/// Errors from the peer transport.
+///
+/// A failed [`PeerEndpoint::connect`] reports the local verifier's reason
+/// (`NotMember`, `UnexpectedPeer`, or `Tls` for chain failures) when it caused the failure.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum TransportError {
     #[error("UDP socket error: {0}")]
     Socket(#[from] io::Error),
@@ -70,7 +81,16 @@ pub struct PeerEndpoint {
     endpoint: Endpoint,
     config: Arc<PeerEndpointConfig>,
     connections: Arc<Mutex<HashMap<PeerId, RegisteredConnection>>>,
+    handshake_slots: Arc<Semaphore>,
+    results_tx: mpsc::Sender<HandshakeResult>,
+    results_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<HandshakeResult>>>,
 }
+
+/// A finished incoming handshake. The permit frees its slot once `accept` collects it.
+type HandshakeResult = (
+    Result<AuthenticatedConnection, TransportError>,
+    OwnedSemaphorePermit,
+);
 
 impl PeerEndpoint {
     /// Bind an endpoint in a Tokio runtime with I/O and time enabled.
@@ -103,8 +123,14 @@ impl PeerEndpoint {
             socket,
             Arc::new(quinn::TokioRuntime),
         )?;
+        // Slots bound both running handshakes and uncollected results, so sends never block.
+        let slots = config.accept.max_concurrent_handshakes;
+        let (results_tx, results_rx) = mpsc::channel(slots);
         Ok(Self {
             endpoint,
+            handshake_slots: Arc::new(Semaphore::new(slots)),
+            results_tx,
+            results_rx: Arc::new(tokio::sync::Mutex::new(results_rx)),
             config: Arc::new(config),
             connections: Arc::default(),
         })
@@ -124,13 +150,16 @@ impl PeerEndpoint {
         addr: SocketAddr,
         expected_peer: PeerId,
     ) -> Result<AuthenticatedConnection, TransportError> {
-        let config = self.config.client_config(expected_peer)?;
+        let rejection = DialRejection::default();
+        let config = self
+            .config
+            .client_config(expected_peer, rejection.clone())?;
         // Quinn requires a name parameter. TLS uses the pinned PeerId and sends no SNI.
         let connecting = self
             .endpoint
             .connect_with(config, addr, "qorynth.invalid")?;
         let deadline = self.config.handshake_timeout;
-        timeout(deadline, async {
+        let result = timeout(deadline, async {
             let connection = AuthenticatedConnection::new(connecting.await?)?;
             // Quinn completes Connecting on the dialer before the listener has verified
             // the client certificate. The listener signals successful verification with
@@ -138,25 +167,83 @@ impl PeerEndpoint {
             connection.inner.accept_uni().await?.read_to_end(0).await?;
             self.register(connection, None)
         })
-        .await
-        .map_err(|_| TransportError::HandshakeTimeout(deadline))?
+        .await;
+        match result {
+            Ok(Ok(connection)) => Ok(connection),
+            // The verifier's own reason is more precise than the resulting TLS alert.
+            Ok(Err(error)) => Err(rejection
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .unwrap_or(error)),
+            Err(_) => Err(TransportError::HandshakeTimeout(deadline)),
+        }
     }
 
-    /// Accept the next incoming attempt. The deadline begins when an attempt arrives.
+    /// Accept the next authenticated connection or failed attempt.
+    ///
+    /// Each attempt completes its handshake in its own task, so a stalled attempt does not
+    /// delay others. At most `max_concurrent_handshakes` attempts, counting results not yet
+    /// returned here, are admitted at once. The deadline begins when an attempt arrives.
+    /// Results are produced only while some caller is polling `accept`.
     pub async fn accept(&self) -> Result<AuthenticatedConnection, TransportError> {
-        let incoming = self
-            .endpoint
-            .accept()
-            .await
-            .ok_or(TransportError::EndpointClosed)?;
+        let mut results = self.results_rx.lock().await;
+        loop {
+            let admission = async {
+                let permit = self
+                    .handshake_slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| TransportError::EndpointClosed)?;
+                let incoming = self
+                    .endpoint
+                    .accept()
+                    .await
+                    .ok_or(TransportError::EndpointClosed)?;
+                Ok::<_, TransportError>((permit, incoming))
+            };
+            tokio::select! {
+                biased;
+                Some((result, _slot)) = results.recv() => return result,
+                admitted = admission => match admitted {
+                    Ok((permit, incoming)) => self.start_handshake(permit, incoming),
+                    Err(error) => {
+                        return match results.try_recv() {
+                            Ok((result, _slot)) => result,
+                            Err(_) => Err(error),
+                        };
+                    }
+                },
+            }
+        }
+    }
+
+    fn start_handshake(&self, permit: OwnedSemaphorePermit, incoming: quinn::Incoming) {
+        // A Retry costs one round trip but keeps spoofed sources from holding handshake state.
+        // It is enabled by default and can be disabled for peers whose addresses cannot be
+        // validated this way.
+        if self.config.accept.retry_unvalidated
+            && incoming.may_retry()
+            && !incoming.remote_address_validated()
+        {
+            // A refused Retry only drops the attempt, so there is nothing to report.
+            let _ = incoming.retry();
+            return;
+        }
+        let endpoint = self.clone();
         let deadline = self.config.handshake_timeout;
-        timeout(deadline, async {
-            let connection = AuthenticatedConnection::new(incoming.await?)?;
-            let confirmation = connection.inner.open_uni().await?;
-            self.register(connection, Some(confirmation))
-        })
-        .await
-        .map_err(|_| TransportError::HandshakeTimeout(deadline))?
+        tokio::spawn(async move {
+            let result = timeout(deadline, async {
+                let connection = AuthenticatedConnection::new(incoming.await?)?;
+                let confirmation = connection.inner.open_uni().await?;
+                endpoint.register(connection, Some(confirmation))
+            })
+            .await
+            .unwrap_or(Err(TransportError::HandshakeTimeout(deadline)));
+            // The channel holds one slot per permit, and `endpoint` keeps its receiver alive.
+            let _ = endpoint.results_tx.send((result, permit)).await;
+        });
     }
 
     fn register(
@@ -324,5 +411,7 @@ impl AuthenticatedConnection {
     }
 }
 
+#[cfg(test)]
+mod hardening_tests;
 #[cfg(test)]
 mod tests;

@@ -167,8 +167,9 @@ async fn same_ca_but_unauthorized_client_is_rejected_by_both_connection_apis() -
     assert!(matches!(error, TransportError::NotMember(id) if id == unlisted.local_peer_id()));
 
     let (dial, accept) = connect_pair(&unlisted, &allowed).await;
-    assert_tls_rejection(dial);
-    assert_tls_rejection(accept);
+    // The listener's membership check rejects the client (access_denied).
+    assert_eq!(alert_of(dial), Alert::Received(ACCESS_DENIED));
+    assert_eq!(alert_of(accept), Alert::Sent(ACCESS_DENIED));
     Ok(())
 }
 
@@ -178,7 +179,8 @@ async fn a_dial_pins_the_expected_id_even_if_the_actual_server_is_a_member() -> 
     let a = ca.issue_leaf(&[])?;
     let b = ca.issue_leaf(&[])?;
     let expected = peer_id(&ca.issue_leaf(&[])?)?;
-    let members = [peer_id(&a)?, peer_id(&b)?, expected];
+    let b_id = peer_id(&b)?;
+    let members = [peer_id(&a)?, b_id, expected];
     let a = endpoint(&ca, a, &members)?;
     let b = endpoint(&ca, b, &members)?;
 
@@ -190,8 +192,12 @@ async fn a_dial_pins_the_expected_id_even_if_the_actual_server_is_a_member() -> 
         )
     })
     .await?;
-    assert_tls_rejection(dial);
-    assert_tls_rejection(accept);
+    // The dialer reports the pin mismatch itself and aborts; the listener sees that alert.
+    assert!(matches!(
+        dial.unwrap_err(),
+        TransportError::UnexpectedPeer { expected: e, actual } if e == expected && actual == b_id
+    ));
+    assert_eq!(alert_of(accept), Alert::Received(ACCESS_DENIED));
     Ok(())
 }
 
@@ -206,11 +212,18 @@ async fn membership_does_not_replace_cluster_ca_validation() -> TestResult {
     // Both endpoints trust the cluster CA. One presents a certificate from a different CA.
     let trusted = endpoint(&ca, trusted, &members)?;
     let untrusted = endpoint(&ca, untrusted, &members)?;
-    for (dialer, listener) in [(&trusted, &untrusted), (&untrusted, &trusted)] {
-        let (dial, accept) = connect_pair(dialer, listener).await;
-        assert_tls_rejection(dial);
-        assert_tls_rejection(accept);
-    }
+    // Dialing the foreign-CA node: the dialer's chain check fails and the listener sees its alert.
+    let (dial, accept) = connect_pair(&trusted, &untrusted).await;
+    let error = dial.unwrap_err();
+    assert!(
+        matches!(&error, TransportError::Tls(tls) if format!("{tls:?}").starts_with("InvalidCertificate")),
+        "{error:?}"
+    );
+    assert_eq!(alert_of(accept), Alert::Received(DECRYPT_ERROR));
+    // Dialing from the foreign-CA node: the listener's chain check rejects the client.
+    let (dial, accept) = connect_pair(&untrusted, &trusted).await;
+    assert_eq!(alert_of(dial), Alert::Received(DECRYPT_ERROR));
+    assert_eq!(alert_of(accept), Alert::Sent(DECRYPT_ERROR));
     Ok(())
 }
 
@@ -230,14 +243,25 @@ async fn dial_times_out_when_the_remote_udp_socket_does_not_answer() -> TestResu
     Ok(())
 }
 
-fn assert_tls_rejection(result: Result<PeerConnection, TransportError>) {
+/// Which side observed a TLS alert: raised locally, or received from the remote peer.
+#[derive(Debug, PartialEq)]
+enum Alert {
+    Sent(u64),
+    Received(u64),
+}
+
+fn alert_of(result: Result<PeerConnection, TransportError>) -> Alert {
     let error = result.unwrap_err();
-    let code = match &error {
-        TransportError::Connection(quinn::ConnectionError::TransportError(local)) => local.code,
+    match &error {
+        TransportError::Connection(quinn::ConnectionError::TransportError(local)) => {
+            Alert::Sent(local.code.into())
+        }
         TransportError::Connection(quinn::ConnectionError::ConnectionClosed(remote)) => {
-            remote.error_code
+            Alert::Received(remote.error_code.into())
         }
         _ => panic!("expected a TLS alert, got {error:?}"),
-    };
-    assert!((0x100..=0x1ff).contains(&u64::from(code)), "{error:?}");
+    }
 }
+
+const ACCESS_DENIED: u64 = 0x131;
+const DECRYPT_ERROR: u64 = 0x133;

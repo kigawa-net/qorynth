@@ -1,7 +1,8 @@
-use qorynth_transport::{
-    CertificateAuthority, quinn_client_config, quinn_server_config, rustls_client_config,
-    rustls_server_config, shared_udp_endpoints, udp_hole_punch_probe,
+use qorynth_transport::spike::{
+    quinn_client_config, quinn_server_config, rustls_client_config, rustls_server_config,
+    shared_udp_endpoints,
 };
+use qorynth_transport::{CertificateAuthority, udp_hole_punch_probe};
 use rand::RngCore;
 use std::error::Error;
 

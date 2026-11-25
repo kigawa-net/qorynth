@@ -1,8 +1,9 @@
 use std::error::Error;
 
-use qorynth_transport::{
-    CertificateAuthority, quinn_client_config, quinn_client_endpoint, quinn_server_config,
-    rustls_client_config, rustls_server_config,
+use qorynth_transport::CertificateAuthority;
+use qorynth_transport::spike::{
+    quinn_client_config, quinn_client_endpoint, quinn_server_config, rustls_client_config,
+    rustls_server_config,
 };
 use quinn::Endpoint;
 

@@ -90,12 +90,12 @@ async fn live_membership_and_revocation_apply_without_rebinding() -> TestResult 
     assert!(matches!(
         new_outbound.unwrap_err(),
         TransportError::Connection(quinn::ConnectionError::ConnectionClosed(close))
-            if u64::from(close.error_code) == 0x12e // certificate_unknown
+            if u64::from(close.error_code) == 0x131 // access_denied
     ));
     let error = new_inbound.unwrap_err();
     assert!(
         matches!(&error, TransportError::Connection(quinn::ConnectionError::TransportError(error))
-            if u64::from(error.code) == 0x12e),
+            if u64::from(error.code) == 0x131),
         "{error:?}"
     );
     assert!(matches!(
@@ -219,7 +219,7 @@ fn transport_limits_are_applied_in_both_directions() -> TestResult {
     let (config, _) = pair_configs()?;
     let default = PeerTransportConfig::default();
     let server = config.server_config()?;
-    let client = config.client_config(config.local_peer_id)?;
+    let client = config.client_config(config.local_peer_id, Default::default())?;
     let transport = format!("{:?}", server.transport);
     assert!(format!("{client:?}").contains(&transport));
     assert!(transport.contains(&format!(
@@ -250,7 +250,7 @@ fn transport_limits_are_applied_in_both_directions() -> TestResult {
         send_window: 16384,
     })?;
     let server = config.server_config()?;
-    let client = config.client_config(config.local_peer_id)?;
+    let client = config.client_config(config.local_peer_id, Default::default())?;
     let transport = format!("{:?}", server.transport);
     assert!(format!("{client:?}").contains(&transport));
     for field in [

@@ -6,5 +6,6 @@ edition.workspace = true
 qorynth-transport.workspace = true
 
 [dev-dependencies]
+qorynth-transport = { workspace = true, features = ["test-util"] }
 quinn.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

@@ -612,6 +612,7 @@ name = "qorynth-transport"
 version = "0.0.0"
 dependencies = [
  "qorynth-proto",
+ "qorynth-transport",
  "quinn",
  "rand 0.9.5",
  "rcgen",

@@ -2,11 +2,20 @@
 name = "qorynth-transport"
 edition.workspace = true
 
+[features]
+spike = ["test-util"]
+test-util = ["dep:rcgen"]
+
 [dependencies]
 qorynth-proto.workspace = true
 quinn = { workspace = true, features = ["runtime-tokio", "rustls-ring"] }
 rustls.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "sync", "time"] }
 thiserror.workspace = true
+rcgen = { workspace = true, optional = true }
+
+[dev-dependencies]
+# Enables the spike module for the S1/S3 examples without exposing it by default.
+qorynth-transport = { path = ".", features = ["spike"] }
 rcgen.workspace = true
 rand.workspace = true
