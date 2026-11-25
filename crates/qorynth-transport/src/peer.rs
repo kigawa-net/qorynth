@@ -110,14 +110,18 @@ impl PeerEndpoint {
     /// Use a pre-wrapped UDP socket, including a caller-provided packet demultiplexer.
     ///
     /// Use one Quinn endpoint per socket. If probes must be received while QUIC is
-    /// running, demultiplex them in the socket implementation.
+    /// running, demultiplex them in the socket implementation (see [`crate::mux`]).
     pub fn from_abstract_socket(
         socket: Arc<dyn AsyncUdpSocket>,
         config: PeerEndpointConfig,
     ) -> Result<Self, TransportError> {
         tokio::runtime::Handle::try_current()?;
+        // Never advertise the QUIC grease bit: peers must keep the fixed bit (0x40) set so a
+        // multiplexing socket can tell QUIC from probes by the first byte (RFC 9443).
+        let mut endpoint_config = quinn::EndpointConfig::default();
+        endpoint_config.grease_quic_bit(false);
         let endpoint = Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
+            endpoint_config,
             Some(config.server_config()?),
             socket,
             Arc::new(quinn::TokioRuntime),

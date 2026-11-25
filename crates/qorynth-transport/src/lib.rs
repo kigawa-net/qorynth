@@ -2,6 +2,7 @@
 
 use std::{io, net::SocketAddr};
 
+pub mod mux;
 mod peer;
 mod peer_tls;
 #[cfg(feature = "spike")]
@@ -9,6 +10,7 @@ pub mod spike;
 #[cfg(any(test, feature = "test-util"))]
 mod test_util;
 
+pub use mux::{MuxConfig, MuxSocket, ProbeHandle, ProbeKind, ProbePacket, ProbeStats};
 pub use peer::{AuthenticatedConnection, DUPLICATE_CONNECTION_CODE, PeerEndpoint, TransportError};
 pub use peer_tls::{PeerAcceptConfig, PeerEndpointConfig, PeerTransportConfig};
 pub use quinn::{RecvStream, SendStream, VarInt};

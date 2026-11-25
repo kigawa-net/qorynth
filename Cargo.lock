@@ -598,6 +598,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "qorynth-testkit"
+version = "0.0.0"
+dependencies = [
+ "qorynth-proto",
+ "qorynth-transport",
+ "quinn",
+ "rand 0.9.5",
+ "tokio",
+]
+
+[[package]]
 name = "qorynth-threshold"
 version = "0.0.0"
 

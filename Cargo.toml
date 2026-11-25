@@ -4,6 +4,7 @@ members = [
     "crates/qorynth-tpm",
     "crates/qorynth-proto",
     "crates/qorynth-transport",
+    "crates/qorynth-testkit",
     "crates/qorynth-node",
     "crates/qorynth-seal",
     "crates/qorynth-signal",
