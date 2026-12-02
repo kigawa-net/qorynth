@@ -95,6 +95,37 @@ impl PeerAuthorizer for SnapshotAuthorizer {
     }
 }
 
+/// Apply a committed snapshot to the live authorizer and close existing connections to
+/// members that are now revoked.
+///
+/// Call this whenever the membership registry commits a change. New handshakes use the new
+/// snapshot immediately; existing connections to revoked members are closed with
+/// [`REVOCATION_CLOSE_CODE`].
+pub fn publish_snapshot(
+    endpoint: &qorynth_transport::PeerEndpoint,
+    authorizer: &SnapshotAuthorizer,
+    snapshot: AuthorizationSnapshot,
+) -> usize {
+    let revoked: Vec<NodeId> = snapshot
+        .entries
+        .iter()
+        .filter(|entry| entry.status == MemberStatus::Revoked)
+        .map(|entry| entry.node_id)
+        .collect();
+    let count = revoked.len();
+    authorizer.set_snapshot(snapshot);
+    for node_id in revoked {
+        endpoint.revoke(
+            node_id,
+            qorynth_transport::VarInt::from_u32(REVOCATION_CLOSE_CODE),
+        );
+    }
+    count
+}
+
+/// Application close code used when a member is revoked while connected.
+pub const REVOCATION_CLOSE_CODE: u32 = 0x300;
+
 fn denied(reason: &str) -> TransportError {
     TransportError::Authorization(reason.to_owned())
 }

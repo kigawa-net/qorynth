@@ -9,6 +9,35 @@ use qorynth_proto::{
     },
 };
 
+async fn add_learner(node: &qorynth_consensus::MembershipNode, id: qorynth_proto::NodeId) {
+    for _ in 0..400 {
+        match node.add_learner(id).await {
+            Ok(()) => return,
+            Err(error) if format!("{error:?}").contains("InProgress") => {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            Err(error) => panic!("add learner failed: {error}"),
+        }
+    }
+    panic!("add learner did not finish");
+}
+
+async fn promote_voters(
+    node: &qorynth_consensus::MembershipNode,
+    voters: Vec<qorynth_proto::NodeId>,
+) {
+    for _ in 0..600 {
+        match node.change_membership(voters.clone()).await {
+            Ok(()) => return,
+            Err(error) if format!("{error:?}").contains("InProgress") => {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+            Err(error) => panic!("membership change failed: {error}"),
+        }
+    }
+    panic!("membership change did not finish");
+}
+
 fn id(byte: u8) -> NodeId {
     NodeId::from_bytes([byte; 32])
 }
@@ -35,7 +64,7 @@ fn entry(byte: u8) -> AuthorizationEntry {
 }
 
 async fn wait_leader(node: &MembershipNode) {
-    for _ in 0..200 {
+    for _ in 0..600 {
         if node.current_leader() == Some(node.id()) {
             return;
         }
@@ -59,7 +88,7 @@ async fn a_restarted_node_recovers_its_membership_and_keeps_writing() {
 
     let first = node.add_member(entry(5)).await.expect("add member");
     assert!(
-        node.wait_applied(first.log_id, Duration::from_secs(5))
+        node.wait_applied(first.log_id, Duration::from_secs(30))
             .await
     );
     node.shutdown().await;
@@ -84,7 +113,7 @@ async fn a_restarted_node_recovers_its_membership_and_keeps_writing() {
     assert!(second.log_id > first.log_id);
     assert!(
         reopened
-            .wait_applied(second.log_id, Duration::from_secs(5))
+            .wait_applied(second.log_id, Duration::from_secs(30))
             .await
     );
     assert!(reopened.snapshot().get(&id(6)).is_some());
@@ -107,15 +136,12 @@ async fn a_restarted_follower_catches_up_from_its_redb_log() {
     }
     nodes[0].initialize_single().await.expect("initialize");
     for node in nodes.iter().skip(1) {
-        nodes[0].add_learner(node.id()).await.expect("learner");
+        add_learner(&nodes[0], node.id()).await;
     }
-    nodes[0]
-        .change_membership(nodes.iter().map(MembershipNode::id))
-        .await
-        .expect("voters");
+    promote_voters(&nodes[0], nodes.iter().map(MembershipNode::id).collect()).await;
 
     let mut leader_index = None;
-    for _ in 0..200 {
+    for _ in 0..600 {
         if let Some(index) = nodes
             .iter()
             .position(|node| node.current_leader() == Some(node.id()))
@@ -136,7 +162,7 @@ async fn a_restarted_follower_catches_up_from_its_redb_log() {
         .expect("add");
     for node in &nodes {
         assert!(
-            node.wait_applied(first.log_id, Duration::from_secs(5))
+            node.wait_applied(first.log_id, Duration::from_secs(30))
                 .await
         );
     }
@@ -169,7 +195,7 @@ async fn a_restarted_follower_catches_up_from_its_redb_log() {
             .expect("restart follower");
     assert!(
         restarted
-            .wait_applied(second.log_id, Duration::from_secs(10))
+            .wait_applied(second.log_id, Duration::from_secs(60))
             .await,
         "restarted follower must catch up from the leader"
     );

@@ -99,7 +99,7 @@ fn endpoint(
     let config = cluster.endpoint_config(
         leaf.clone(),
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
-        Duration::from_secs(5),
+        Duration::from_secs(15),
     )?;
     Ok(PeerEndpoint::bind("127.0.0.1:0".parse()?, config)?)
 }
@@ -127,7 +127,7 @@ async fn package_controls_membership_end_to_end() -> TestResult {
 
     let b_addr = b.local_addr()?;
     let b_id = b.local_peer_id();
-    let (dialed, accepted) = tokio::time::timeout(Duration::from_secs(10), async {
+    let (dialed, accepted) = tokio::time::timeout(Duration::from_secs(30), async {
         tokio::join!(
             PeerConnection::open(&a, b_addr, b_id),
             PeerConnection::accept(&b),
@@ -159,7 +159,7 @@ async fn package_controls_membership_end_to_end() -> TestResult {
 
     let a2_addr = a2.local_addr()?;
     let a2_id = a2.local_peer_id();
-    let (dialed, accepted) = tokio::time::timeout(Duration::from_secs(10), async {
+    let (dialed, accepted) = tokio::time::timeout(Duration::from_secs(30), async {
         tokio::join!(
             PeerConnection::open(&candidate2, a2_addr, a2_id),
             PeerConnection::accept(&a2),

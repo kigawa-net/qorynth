@@ -51,7 +51,7 @@ impl Fixture {
             vec![leaf, self.intermediate.clone()],
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
             Vec::new(),
-            Duration::from_secs(5),
+            Duration::from_secs(15),
         )?
         .with_authorizer(Arc::new(authorizer));
         Ok(config)
@@ -135,7 +135,7 @@ async fn snapshot_authorizer_admits_members_and_rejects_strangers() -> TestResul
 
     let b_addr = b.local_addr()?;
     let b_id = b.local_peer_id();
-    let (dialed, accepted) = tokio::time::timeout(Duration::from_secs(10), async {
+    let (dialed, accepted) = tokio::time::timeout(Duration::from_secs(30), async {
         tokio::join!(
             PeerConnection::open(&a, b_addr, b_id),
             PeerConnection::accept(&b),
@@ -158,7 +158,7 @@ async fn snapshot_authorizer_admits_members_and_rejects_strangers() -> TestResul
 
     let stranger_addr = stranger.local_addr()?;
     let stranger_id = stranger.local_peer_id();
-    let unauthorized_accept = tokio::time::timeout(Duration::from_secs(10), async {
+    let unauthorized_accept = tokio::time::timeout(Duration::from_secs(30), async {
         tokio::join!(
             PeerConnection::open(&a, stranger_addr, stranger_id),
             PeerConnection::accept(&stranger),

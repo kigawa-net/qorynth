@@ -94,3 +94,13 @@ qorynth ca verify --chain node-leaf/cert.pem node-ca/cert.pem --root root/cert.p
   - 単一ノード: `Add` コミット → shutdown → 同じ redb から再起動すると、**適用済みスナップショットと log_id が復元**され、そのまま次の書き込みができる。
   - 3 ノード: 各ノードが別々の redb を持ち、**フォロワー 1 台を停止 → 残り 2 台で追加コミット → 停止ノードを同じ redb から再起動すると追いつく**（ログと状態機械の復旧）。
 - 残: QUIC RPC（`qorynth-raft/1`）、スナップショット転送、genesis の署名固定、learner→voter の運用自動化。
+
+## P2-7（第一段階）: 失効の反映と既存接続の切断
+
+- `qorynth_node::authorizer::publish_snapshot(endpoint, authorizer, snapshot)` を追加。
+  - コミット済み `AuthorizationSnapshot` を `SnapshotAuthorizer` に反映（以後のハンドシェイクは新しい認可を使う）。
+  - `Revoked` の NodeId ごとに `PeerEndpoint::revoke` を呼び、当該ピアの全 ALPN の既存接続をアプリケーションコード `0x300`（`REVOCATION_CLOSE_CODE`）で閉じる。
+  - 戻り値は失効として処理したエントリ数。
+- 使い方: Raft がメンバーシップ変更をコミットしたら、そのスナップショットを `publish_snapshot` に渡す（`MembershipNode::snapshot()`）。ポーリングまたは変更通知で反映する。
+- 検証（`crates/qorynth-node/tests/revocation.rs`）: A↔B 接続中に B を Revoked にしたスナップショットを publish すると、既存接続が閉じ、以後の B→A の新規ハンドシェイクも拒否される。
+- 残: Signaling への失効反映（Signal は Raft に参加しないため、認可スナップショットの購読経路が未実装）。ノード側の自動反映ループ（watch/mpsc）も未実装で、現状は呼び出し側が publish する。

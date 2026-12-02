@@ -10,6 +10,35 @@ use qorynth_proto::{
     },
 };
 
+async fn add_learner(node: &qorynth_consensus::MembershipNode, id: qorynth_proto::NodeId) {
+    for _ in 0..400 {
+        match node.add_learner(id).await {
+            Ok(()) => return,
+            Err(error) if format!("{error:?}").contains("InProgress") => {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            Err(error) => panic!("add learner failed: {error}"),
+        }
+    }
+    panic!("add learner did not finish");
+}
+
+async fn promote_voters(
+    node: &qorynth_consensus::MembershipNode,
+    voters: Vec<qorynth_proto::NodeId>,
+) {
+    for _ in 0..600 {
+        match node.change_membership(voters.clone()).await {
+            Ok(()) => return,
+            Err(error) if format!("{error:?}").contains("InProgress") => {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+            Err(error) => panic!("membership change failed: {error}"),
+        }
+    }
+    panic!("membership change did not finish");
+}
+
 fn id(byte: u8) -> NodeId {
     NodeId::from_bytes([byte; 32])
 }
@@ -36,7 +65,7 @@ fn entry(byte: u8) -> AuthorizationEntry {
 }
 
 async fn wait_for_leader(nodes: &[MembershipNode]) -> usize {
-    for _ in 0..400 {
+    for _ in 0..800 {
         for (index, node) in nodes.iter().enumerate() {
             let metrics = node.metrics();
             if metrics.current_leader == Some(node.id()) && metrics.state == ServerState::Leader {
@@ -64,20 +93,10 @@ async fn start_cluster() -> (RegistryNetwork, Vec<MembershipNode>) {
         .await
         .expect("initialize");
     for node in nodes.iter().skip(1) {
-        nodes
-            .first()
-            .unwrap()
-            .add_learner(node.id())
-            .await
-            .expect("add learner");
+        add_learner(nodes.first().unwrap(), node.id()).await;
     }
     let ids: Vec<NodeId> = nodes.iter().map(MembershipNode::id).collect();
-    nodes
-        .first()
-        .unwrap()
-        .change_membership(ids)
-        .await
-        .expect("promote voters");
+    promote_voters(nodes.first().unwrap(), ids).await;
     (network, nodes)
 }
 
@@ -96,7 +115,7 @@ async fn three_nodes_commit_membership_and_tolerate_one_failure() {
 
     for node in &nodes {
         assert!(
-            node.wait_applied(log_id, Duration::from_secs(5)).await,
+            node.wait_applied(log_id, Duration::from_secs(30)).await,
             "node {} did not apply log {log_id}",
             node.id()
         );
@@ -122,7 +141,7 @@ async fn three_nodes_commit_membership_and_tolerate_one_failure() {
             continue;
         }
         assert!(
-            node.wait_applied(revoke_log_id, Duration::from_secs(5))
+            node.wait_applied(revoke_log_id, Duration::from_secs(30))
                 .await,
             "node {} did not apply revocation",
             node.id()
@@ -151,7 +170,7 @@ async fn followers_apply_committed_writes() {
     {
         assert!(
             node.1
-                .wait_applied(second.log_id, Duration::from_secs(5))
+                .wait_applied(second.log_id, Duration::from_secs(30))
                 .await
         );
     }

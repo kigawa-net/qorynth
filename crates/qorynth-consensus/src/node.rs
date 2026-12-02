@@ -53,9 +53,9 @@ impl MembershipNode {
         let config = Arc::new(
             Config {
                 cluster_name: "qorynth-membership".to_owned(),
-                heartbeat_interval: 100,
-                election_timeout_min: 300,
-                election_timeout_max: 600,
+                heartbeat_interval: 200,
+                election_timeout_min: 1000,
+                election_timeout_max: 2000,
                 ..Default::default()
             }
             .validate()?,
