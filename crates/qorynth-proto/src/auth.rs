@@ -197,6 +197,78 @@ impl AuthorizationSnapshot {
     }
 }
 
+/// Current version of the on-disk cluster package format.
+pub const CLUSTER_PACKAGE_VERSION: u32 = 1;
+
+/// One role-specific intermediate CA certificate in a cluster package.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct IntermediateRef {
+    pub role: CertRole,
+    /// DER-encoded intermediate CA certificate.
+    pub der: Vec<u8>,
+}
+
+/// Portable cluster trust and authorization document.
+///
+/// The package is public data: the root and intermediate certificates, the current
+/// authorization snapshot, and the format version. Private keys never belong in it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ClusterPackage {
+    pub version: u32,
+    pub cluster: ClusterId,
+    pub root_der: Vec<u8>,
+    pub intermediates: Vec<IntermediateRef>,
+    pub snapshot: AuthorizationSnapshot,
+}
+
+impl ClusterPackage {
+    /// Build a package after checking that the cluster ID and role set are consistent.
+    pub fn new(
+        cluster: ClusterId,
+        root_der: Vec<u8>,
+        intermediates: Vec<IntermediateRef>,
+        snapshot: AuthorizationSnapshot,
+    ) -> Result<Self, AuthError> {
+        let mut seen = Vec::new();
+        for intermediate in &intermediates {
+            if seen.contains(&intermediate.role) {
+                return Err(AuthError::InvalidPackage);
+            }
+            seen.push(intermediate.role);
+        }
+        if root_der.is_empty() || snapshot.cluster != cluster {
+            return Err(AuthError::InvalidPackage);
+        }
+        Ok(Self {
+            version: CLUSTER_PACKAGE_VERSION,
+            cluster,
+            root_der,
+            intermediates,
+            snapshot,
+        })
+    }
+
+    pub fn intermediate(&self, role: CertRole) -> Option<&[u8]> {
+        self.intermediates
+            .iter()
+            .find(|intermediate| intermediate.role == role)
+            .map(|intermediate| intermediate.der.as_slice())
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, AuthError> {
+        postcard::to_allocvec(self).map_err(|_| AuthError::InvalidPackage)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, AuthError> {
+        let package: Self = postcard::from_bytes(bytes).map_err(|_| AuthError::InvalidPackage)?;
+        if package.version != CLUSTER_PACKAGE_VERSION || package.snapshot.cluster != package.cluster
+        {
+            return Err(AuthError::InvalidPackage);
+        }
+        Ok(package)
+    }
+}
+
 pub fn san_uri(cluster: &ClusterId, role: CertRole, node_id: &NodeId) -> String {
     format!("qorynth://{cluster}/{role}/{node_id}")
 }
@@ -247,6 +319,8 @@ pub enum AuthError {
     InvalidSan,
     #[error("node ID must be 64 lowercase hexadecimal digits")]
     InvalidNodeId,
+    #[error("invalid cluster package")]
+    InvalidPackage,
 }
 
 #[cfg(test)]

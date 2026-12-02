@@ -233,14 +233,14 @@ fn new_key() -> Result<(KeyPair, PrivatePkcs8KeyDer<'static>)> {
 }
 
 fn load_ca(dir: &Path) -> Result<(CertificateDer<'static>, KeyPair)> {
-    let cert = read_ca_file(dir, "cert", "CERTIFICATE")?.into();
-    let der = PrivatePkcs8KeyDer::from(read_ca_file(dir, "key", "PRIVATE KEY")?);
+    let cert = read_ca_dir(dir, "cert", "CERTIFICATE")?.into();
+    let der = PrivatePkcs8KeyDer::from(read_ca_dir(dir, "key", "PRIVATE KEY")?);
     let key = KeyPair::from_der_and_sign_algo(&der.into(), &PKCS_ECDSA_P256_SHA256)
         .map_err(|_| "invalid P-256 CA private key")?;
     Ok((cert, key))
 }
 
-fn read_ca_file(dir: &Path, name: &str, tag: &str) -> Result<Vec<u8>> {
+pub(crate) fn read_ca_dir(dir: &Path, name: &str, tag: &str) -> Result<Vec<u8>> {
     match fs::read(dir.join(format!("{name}.der"))) {
         Ok(bytes) => Ok(bytes),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -250,7 +250,7 @@ fn read_ca_file(dir: &Path, name: &str, tag: &str) -> Result<Vec<u8>> {
     }
 }
 
-fn read_one(path: &Path, tag: &str) -> Result<Vec<u8>> {
+pub(crate) fn read_one(path: &Path, tag: &str) -> Result<Vec<u8>> {
     let mut objects = read_objects(path, tag)?;
     if objects.len() == 1 {
         Ok(objects.remove(0))

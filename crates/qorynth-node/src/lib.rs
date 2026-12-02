@@ -2,6 +2,7 @@
 
 pub mod authorizer;
 pub mod candidates;
+pub mod cluster;
 pub mod connector;
 pub mod discovery;
 pub mod puncher;

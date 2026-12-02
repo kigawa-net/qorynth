@@ -48,3 +48,19 @@ qorynth ca verify --chain node-leaf/cert.pem node-ca/cert.pem --root root/cert.p
 - `qorynth-node::authorizer::SnapshotAuthorizer` は、ピン留めした Root と中間 CA で `qorynth_pki::verify_leaf_chain` を実行し、`AuthorizationSnapshot` のうち**葉の DER 指紋**が Active で、NodeId・ロール・期限が一致する接続だけを許可する。失効（Revoked）や未登録の指紋は拒否する。
 - authorizer はスナップショットを `RwLock` 経由で共有するため、Raft 適用後に `set_snapshot` で差し替えれば、次のハンドシェイクから新しい認可が効く。既存接続の切断は `PeerEndpoint::revoke` で行う（P2-7）。
 - 統合テスト `crates/qorynth-node/tests/pki_authorization.rs`: 同一 CA が発行した未登録の葉（正規の証明書）が拒否されること、登録済みメンバー同士は接続できること、スナップショットで Revoked にしたメンバーが拒否されることを確認。
+
+## P2-6（第一段階）: クラスタパッケージと参加承認（静的スナップショット運用）
+
+- `qorynth_proto::auth::ClusterPackage`（version 1）を追加した。内容は ClusterId、Root DER、ロール別中間 DER、`AuthorizationSnapshot`。postcard で直列化し、秘密鍵は含めない。デコード時に版と ClusterId の一致を検査する。
+- CLI:
+  - `qorynth cluster init --cluster <id> --root-dir <dir> --intermediate node=<dir> --out <file>`
+  - `qorynth cluster inspect --package <file>`
+  - `qorynth member add --package <file> --leaf <cert> [--role <role>]`（SAN URI から NodeId・ロール・クラスタを取得し、葉指紋・期限を登録）
+  - `qorynth member revoke --package <file> --node-id <hex> | --fingerprint <hex>`
+  - `qorynth member list --package <file>`
+- `qorynth_node::cluster::ClusterFile` は package を読み込み、`endpoint_config` で「自身の葉 + パッケージ内の node 中間」のチェーンと `SnapshotAuthorizer` を組み合わせた `PeerEndpointConfig` を作る。静的 members 集合は使わない。
+- 検証（`crates/qorynth-node/tests/cluster_file.rs`, `crates/qorynth-cli/tests/cluster.rs`）:
+  - 同一 CA が発行した未登録の葉は拒否され、パッケージに追加して再読み込みすると接続できる（参加承認の E2E）。
+  - Revoked にしたメンバーは次のハンドシェイクで拒否される。
+  - CLI で init → member add → list → revoke が通り、log_id が単調増加する。
+- 制限: この段階のメンバーシップは**静的スナップショット**であり、Raft 同期（P2-4）と失効の自動伝播（P2-7）は未実装。パッケージの配布は帯域外（管理者がファイルを渡す）を前提とする。

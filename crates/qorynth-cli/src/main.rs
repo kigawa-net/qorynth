@@ -1,4 +1,5 @@
 mod ca;
+mod cluster;
 
 use std::process::ExitCode;
 
@@ -14,11 +15,17 @@ struct Cli {
 enum Command {
     /// Manage the cluster certificate authorities and certificates.
     Ca(ca::CaArgs),
+    /// Assemble and inspect the public cluster package.
+    Cluster(cluster::ClusterArgs),
+    /// Authorize, revoke, and list cluster members.
+    Member(cluster::MemberArgs),
 }
 
 fn main() -> ExitCode {
     let result = match Cli::parse().command {
         Command::Ca(args) => args.run(),
+        Command::Cluster(args) => args.run(),
+        Command::Member(args) => args.run(),
     };
     if let Err(error) = result {
         eprintln!("error: {error}");
