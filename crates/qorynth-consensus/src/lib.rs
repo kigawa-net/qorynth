@@ -15,10 +15,12 @@ pub mod network;
 pub mod node;
 pub mod registry;
 pub mod store;
+pub mod store_redb;
 pub mod types;
 
 pub use network::RegistryNetwork;
-pub use node::{ConsensusError, MembershipNode};
+pub use node::{ConsensusError, MembershipNode, SnapshotSource};
 pub use registry::AuthRegistry;
 pub use store::MemoryStore;
+pub use store_redb::RedbStore;
 pub use types::{MembershipCommand, MembershipResponse, TypeConfig};

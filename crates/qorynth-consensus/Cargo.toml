@@ -5,9 +5,13 @@ publish = false
 
 [dependencies]
 postcard.workspace = true
+redb = "5.0.0"
 openraft = { version = "0.9.25", features = ["serde"] }
 qorynth-proto.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

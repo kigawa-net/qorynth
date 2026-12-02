@@ -111,7 +111,8 @@ async fn raft_committed_membership_authorizes_connections() -> TestResult {
     };
     let mut raft_nodes = Vec::new();
     for byte in [1u8, 2, 3] {
-        raft_nodes.push(MembershipNode::start(raft_id(byte), initial.clone(), &network).await?);
+        raft_nodes
+            .push(MembershipNode::start_memory(raft_id(byte), initial.clone(), &network).await?);
     }
     raft_nodes[0].initialize_single().await?;
     for node in raft_nodes.iter().skip(1) {

@@ -52,7 +52,7 @@ async fn start_cluster() -> (RegistryNetwork, Vec<MembershipNode>) {
     let network = RegistryNetwork::default();
     let mut nodes = Vec::new();
     for byte in [1u8, 2, 3] {
-        let node = MembershipNode::start(id(byte), snapshot(), &network)
+        let node = MembershipNode::start_memory(id(byte), snapshot(), &network)
             .await
             .expect("start node");
         nodes.push(node);

@@ -84,6 +84,12 @@ impl MemoryStore {
     }
 }
 
+impl crate::node::SnapshotSource for MemoryStore {
+    fn snapshot(&self) -> AuthorizationSnapshot {
+        MemoryStore::snapshot(self)
+    }
+}
+
 impl RaftLogReader<TypeConfig> for MemoryStore {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
         &mut self,

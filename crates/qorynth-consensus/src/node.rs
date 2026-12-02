@@ -1,9 +1,9 @@
 //! Single-process membership node wiring storage, network, and Raft.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
 use openraft::{
-    BasicNode, Config, Raft, RaftMetrics,
+    BasicNode, Config, Raft, RaftMetrics, RaftStorage,
     error::{ClientWriteError, InitializeError, RaftError},
 };
 use qorynth_proto::{
@@ -15,8 +15,14 @@ use crate::{
     network::RegistryNetwork,
     registry::AuthRegistry,
     store::MemoryStore,
+    store_redb::RedbStore,
     types::{MembershipCommand, MembershipResponse, TypeConfig},
 };
+
+/// Read access to the committed authorization snapshot.
+pub trait SnapshotSource: Send + Sync + 'static {
+    fn snapshot(&self) -> AuthorizationSnapshot;
+}
 
 /// Errors from operating the membership node.
 #[derive(Debug, thiserror::Error)]
@@ -27,24 +33,23 @@ pub enum ConsensusError {
     Write(#[from] RaftError<NodeId, ClientWriteError<NodeId, BasicNode>>),
 }
 
-/// A running Raft member backed by the in-memory registry store.
+/// A running Raft member backed by a registry store.
 pub struct MembershipNode {
     id: NodeId,
     raft: Raft<TypeConfig>,
-    store: MemoryStore,
+    snapshots: Arc<dyn SnapshotSource>,
 }
 
 impl MembershipNode {
-    /// Start Raft with the given initial snapshot and register it on the network.
-    ///
-    /// The node is not part of a cluster until `initialize` is called on one member and the
-    /// caller adds the others to the membership.
-    pub async fn start(
+    /// Start Raft over an arbitrary store and register it on the in-process network.
+    pub async fn start<S>(
         id: NodeId,
-        initial: AuthorizationSnapshot,
+        store: S,
         network: &RegistryNetwork,
-    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let store = MemoryStore::new(AuthRegistry::new(initial));
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>>
+    where
+        S: RaftStorage<TypeConfig> + SnapshotSource + Clone,
+    {
         let config = Arc::new(
             Config {
                 cluster_name: "qorynth-membership".to_owned(),
@@ -55,10 +60,35 @@ impl MembershipNode {
             }
             .validate()?,
         );
-        let (log_store, state_machine) = openraft::storage::Adaptor::new(store.clone());
+        let snapshots: Arc<dyn SnapshotSource> = Arc::new(store.clone());
+        let (log_store, state_machine) = openraft::storage::Adaptor::new(store);
         let raft = Raft::new(id, config, network.clone(), log_store, state_machine).await?;
         network.register(id, raft.clone());
-        Ok(Self { id, raft, store })
+        Ok(Self {
+            id,
+            raft,
+            snapshots,
+        })
+    }
+
+    /// Start an in-memory member with the given initial snapshot.
+    pub async fn start_memory(
+        id: NodeId,
+        initial: AuthorizationSnapshot,
+        network: &RegistryNetwork,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::start(id, MemoryStore::new(AuthRegistry::new(initial)), network).await
+    }
+
+    /// Start a durable member backed by a redb file.
+    pub async fn start_persistent(
+        id: NodeId,
+        path: impl AsRef<Path>,
+        initial: AuthorizationSnapshot,
+        network: &RegistryNetwork,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let store = RedbStore::open(path, initial)?;
+        Self::start(id, store, network).await
     }
 
     pub fn id(&self) -> NodeId {
@@ -119,7 +149,7 @@ impl MembershipNode {
 
     /// Last committed authorization snapshot known to this node.
     pub fn snapshot(&self) -> AuthorizationSnapshot {
-        self.store.snapshot()
+        self.snapshots.snapshot()
     }
 
     /// Stop the Raft core task.

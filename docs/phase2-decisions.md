@@ -80,3 +80,17 @@ qorynth ca verify --chain node-leaf/cert.pem node-ca/cert.pem --root root/cert.p
   - ストレージとネットワークはインメモリ／同一プロセス。耐久性・再起動復旧・ノード間 RPC（QUIC `qorynth-raft/1`）は未実装。
   - スナップショット転送（InstallSnapshot）は未実装（ログ purge を行わないためテストでは未使用）。
   - genesis の署名付き固定、learner→voter の運用フロー、失効の自動伝播（P2-7）は未着手。
+
+## P2-4（第二段階）: redb 永続化と再起動復旧
+
+- `RedbStore`（`crates/qorynth-consensus/src/store_redb.rs`）を追加。1 ファイル 2 テーブル:
+  - `meta`: vote / last_purged / last_applied / membership / registry（postcard 化した `AuthorizationSnapshot`）/ snapshot_meta / snapshot_data
+  - `logs`: log index → postcard 化した `Entry`
+- `RaftStorage` / `RaftLogReader` / `RaftSnapshotBuilder` を実装。書き込みは redb の write transaction 単位でコミットし、`apply_to_state_machine` は状態（registry・last_applied・membership）を 1 トランザクションで永続化してから返す。
+- `MembershipNode` をストレージ非依存に変更:
+  - `SnapshotSource` トレイト（`snapshot()`）を導入し、`MemoryStore` / `RedbStore` が実装。
+  - `MembershipNode::start(id, store, network)` / `start_memory` / `start_persistent(id, path, initial, network)`。
+- 検証（`crates/qorynth-consensus/tests/persistence.rs`）:
+  - 単一ノード: `Add` コミット → shutdown → 同じ redb から再起動すると、**適用済みスナップショットと log_id が復元**され、そのまま次の書き込みができる。
+  - 3 ノード: 各ノードが別々の redb を持ち、**フォロワー 1 台を停止 → 残り 2 台で追加コミット → 停止ノードを同じ redb から再起動すると追いつく**（ログと状態機械の復旧）。
+- 残: QUIC RPC（`qorynth-raft/1`）、スナップショット転送、genesis の署名固定、learner→voter の運用自動化。
