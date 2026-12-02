@@ -1002,8 +1002,13 @@ version = "0.0.0"
 name = "qorynth-tpm"
 version = "0.0.0"
 dependencies = [
+ "postcard",
+ "qorynth-proto",
  "ring",
  "rustls",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "tss-esapi",
 ]
