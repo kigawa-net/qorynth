@@ -3,6 +3,7 @@ members = [
     "crates/qorynth-threshold",
     "crates/qorynth-tpm",
     "crates/qorynth-proto",
+    "crates/qorynth-pki",
     "crates/qorynth-transport",
     "crates/qorynth-testkit",
     "crates/qorynth-node",
@@ -18,13 +19,19 @@ edition = "2024"
 
 [workspace.dependencies]
 bytes = "1"
+clap = { version = "4", features = ["derive"] }
+p256 = { version = "0.13", default-features = false, features = ["arithmetic"] }
+pem = "3"
 postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
+qorynth-pki = { path = "crates/qorynth-pki" }
 qorynth-proto = { path = "crates/qorynth-proto" }
 qorynth-transport = { path = "crates/qorynth-transport" }
 quinn = { version = "0.11", default-features = false }
 rand = "0.9"
 rcgen = { version = "0.13", features = ["ring"] }
 ring = "0.17"
+rustls-pki-types = "1"
+webpki = { package = "rustls-webpki", version = "0.103", features = ["ring"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = { version = "0.11.1", default-features = false }
@@ -32,3 +39,6 @@ thiserror = "2"
 tokio = "1"
 tracing = "0.1"
 tss-esapi = { version = "7.6", features = ["generate-bindings"] }
+tempfile = "3"
+time = "0.3"
+x509-parser = { version = "0.16", features = ["verify"] }

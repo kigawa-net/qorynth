@@ -1,0 +1,43 @@
+# フェーズ2の確定事項
+
+## P2-1 認証契約
+
+- `qorynth_proto::auth::CertRole` は `node`、`seal`、`signal`、`bao`、`admin` の5種。Signaling の wire `Role` は従来どおり Node、Seal、Signal の3種。共通ロールを相互変換できる。
+- `ClusterId` は ASCII 1〜63 バイト。小文字英字、数字、内部のハイフンを許可し、先頭・末尾は英数字に限定する。デシリアライズ時も同じ規則を適用する。
+- 葉の URI SAN は `qorynth://<cluster>/<role>/<node_id>`。NodeId は DER SPKI の SHA-256 を小文字 hex 64桁で表す。大文字、別スキーム、ポート、パーセントエンコード、余分なパス、クエリ、フラグメントを拒否する。
+- 葉指紋は証明書全体の DER の SHA-256。認可スナップショットの各エントリは NodeId、ロール、状態（Active/Revoked）、葉指紋、葉の期限、追加時刻、追加 LogId を保持する。時刻は UTC Unix 秒。LogId はこの契約では `u64`。
+- スナップショットでは現行状態を葉指紋ごとに1件保持し、更新中は同じ NodeId の旧葉・新葉を併記できる。NodeId 検索は最大の追加 LogId を返す。特定の葉の照合には指紋検索を使う。Active 抽出は状態で絞り、期限は利用側で確認する。
+- 参加要求、発行承認、登録承認に個別の版付き署名ドメインを予約する。各用途の署名対象と参加・承認処理は後続の実装で定義する。
+
+## P2-2 証明書発行・検証
+
+| 証明書 | Basic Constraints | KU | EKU | 既定期間 |
+| --- | --- | --- | --- | --- |
+| オフライン Root | CA=true、pathLen=1 | keyCertSign | なし | 3650日 |
+| ロール別中間 CA | CA=true、pathLen=0 | keyCertSign | なし | 1095日 |
+| Node / Signal | CA=false | digitalSignature | clientAuth + serverAuth | ソフトウェア鍵90日、TPM 鍵365日 |
+| Seal クライアント / Bao / Admin | CA=false | digitalSignature | clientAuth | 同上 |
+| Seal サーバー | CA=false | digitalSignature | serverAuth | 同上 |
+
+- Root、各中間、葉に P-256 の非圧縮公開鍵と ECDSA/SHA-256 署名を使う。CA と葉は別鍵を使う。Seal のクライアントとサーバーは別鍵・別証明書で運用する。葉の CN はロール名と NodeId の先頭16桁をハイフンで連結する。葉には正規 URI SAN を1個付け、Seal サーバーには追加で DNS SAN を1個付ける。
+- CA の許可ロールは `urn:qorynth:ca-role:<role>` の SAN URI に記録する。Root は1種以上、中間は1種を持つ。ロールの照合には、実際に経路に使われた中間の DER と署名済み SAN を使う。
+- 発行時刻を `notBefore` とし、`notAfter` は指定期間と発行元期限の早い方に設定する。検証は両端を含む UTC Unix 秒で行い、猶予を加えない。子証明書の全有効区間が発行元の区間に収まることも確認する。
+- 検証の信頼入力は帯域外で取得した Root とロール別中間の DER。提示側のチェーンは葉と中間1枚で構成する。Root の自己署名、中間の署名とピン、WebPKI が検証した実経路、KU/EKU、SAN、SPKI 由来の NodeId を確認する。期待値を渡した場合は NodeId、ロール、クラスタすべてを照合する。未知 CA、誤ピン、Root 直署名の葉、誤ロール、別クラスタ、時刻範囲外、誤った用途、不正な SAN、SPKI と NodeId の不一致を拒否する。
+- PKCS#10 を使うときは P-256/SHA-256 署名による鍵保有を確認し、証明書の属性は発行側のプロファイルから設定する。SPKI を直接渡す経路では、鍵の由来を呼び出し側で確認する。TPM 鍵の証拠検証、登録済み葉指紋の照合、方向別・ALPN 別の接続認可は後続の統合で扱う。
+- 発行 API はローカル鍵または `rcgen::RemoteKeyPair` から構成した署名器を受け付ける。CLI はファイル鍵を使う。
+
+## CLI
+
+`qorynth ca` から操作する。以下は Node ロールの例。
+
+```sh
+qorynth ca init --out-dir root
+qorynth ca intermediate create --root-dir root --role node --out-dir node-ca
+qorynth ca issue --intermediate-dir node-ca --role node --cluster cluster-01 --spki node-spki.pem --out-dir node-leaf
+qorynth ca inspect node-leaf/cert.pem
+qorynth ca verify --chain node-leaf/cert.pem node-ca/cert.pem --root root/cert.pem --pinned-intermediate trusted-node-ca.pem
+```
+
+- 出力先は新規ディレクトリで、権限を `0700` とする。CA の PKCS#8 鍵ファイルは `0600`。出力形式は `--format pem|der|both`（既定は `both`）。読み込みは PEM と DER に対応し、既定出力の CA ディレクトリでは DER ファイルを優先する。
+- `issue` は `--spki` または `--csr` を指定する。`--tpm` で365日のプロファイル、`--seal-server-dns` で Seal サーバープロファイルを選ぶ。
+- `verify` の `--chain` は葉を先頭にした PEM バンドルまたは証明書ファイルの列を受け付ける。検証対象の期待値を渡すには `--node-id`、`--role`、`--cluster` を併用する。`inspect` は公開メタデータを表示する。

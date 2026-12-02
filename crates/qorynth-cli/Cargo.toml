@@ -1,3 +1,18 @@
 [package]
 name = "qorynth-cli"
 edition.workspace = true
+
+[[bin]]
+name = "qorynth"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+pem.workspace = true
+qorynth-pki.workspace = true
+qorynth-proto.workspace = true
+rcgen.workspace = true
+rustls-pki-types.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
