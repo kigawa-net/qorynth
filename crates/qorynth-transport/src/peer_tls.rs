@@ -18,6 +18,8 @@ use rustls::{
     CertificateError, DigitallySignedStruct, DistinguishedName, RootCertStore, SignatureScheme,
 };
 
+use crate::PeerAuthorizer;
+use crate::authz::SharedAuthorizer;
 use crate::{Alpn, PeerId, TransportError};
 
 const PEER_SIGNATURE: SignatureScheme = SignatureScheme::ECDSA_NISTP256_SHA256;
@@ -128,6 +130,7 @@ pub struct PeerEndpointConfig {
     identity: Arc<SingleCertAndKey>,
     provider: Arc<CryptoProvider>,
     members: Arc<RwLock<HashSet<PeerId>>>,
+    authorizer: Option<SharedAuthorizer>,
     transport: Arc<TransportConfig>,
     alpns: Vec<Alpn>,
     pub(crate) accept: PeerAcceptConfig,
@@ -160,6 +163,7 @@ impl PeerEndpointConfig {
             identity: Arc::new(SingleCertAndKey::from(identity)),
             provider,
             members: Arc::new(RwLock::new(members.into_iter().collect())),
+            authorizer: None,
             transport: PeerTransportConfig::default().build()?,
             alpns: vec![Alpn::P2p],
             accept: PeerAcceptConfig::default(),
@@ -205,6 +209,13 @@ impl PeerEndpointConfig {
         &self.alpns
     }
 
+    /// Install a cluster authorizer. When present it replaces the static membership check on
+    /// both handshake directions and decides whether a peer certificate is currently allowed.
+    pub fn with_authorizer(mut self, authorizer: Arc<dyn PeerAuthorizer>) -> Self {
+        self.authorizer = Some(authorizer);
+        self
+    }
+
     /// Set transport limits for endpoints subsequently bound using this config.
     pub fn with_transport_config(
         mut self,
@@ -234,6 +245,11 @@ impl PeerEndpointConfig {
         self.members.read().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether cluster authorization is delegated to a [`PeerAuthorizer`].
+    pub(crate) fn has_authorizer(&self) -> bool {
+        self.authorizer.is_some()
+    }
+
     pub(crate) fn server_config(&self) -> Result<quinn::ServerConfig, TransportError> {
         let tls = self.server_tls_config()?;
         let mut config =
@@ -253,6 +269,7 @@ impl PeerEndpointConfig {
         let verifier = MemberClientVerifier {
             webpki,
             members: self.members.clone(),
+            authorizer: self.authorizer.clone(),
         };
         let mut tls = rustls::ServerConfig::builder_with_provider(self.provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -305,7 +322,7 @@ impl PeerEndpointConfig {
         if !self.alpns.contains(&alpn) {
             return Err(TransportError::InvalidAlpn);
         }
-        if !self.read_members().contains(&expected_peer) {
+        if self.authorizer.is_none() && !self.read_members().contains(&expected_peer) {
             return Err(TransportError::NotMember(expected_peer));
         }
         let verifier = ExpectedServerVerifier {
@@ -313,6 +330,7 @@ impl PeerEndpointConfig {
             provider: self.provider.clone(),
             expected_peer,
             members: self.members.clone(),
+            authorizer: self.authorizer.clone(),
             rejection,
         };
         let mut tls = rustls::ClientConfig::builder_with_provider(self.provider.clone())
@@ -333,6 +351,7 @@ impl PeerEndpointConfig {
 struct MemberClientVerifier {
     webpki: Arc<dyn ClientCertVerifier>,
     members: Arc<RwLock<HashSet<PeerId>>>,
+    authorizer: Option<SharedAuthorizer>,
 }
 
 impl ClientCertVerifier for MemberClientVerifier {
@@ -348,6 +367,15 @@ impl ClientCertVerifier for MemberClientVerifier {
     ) -> Result<ClientCertVerified, rustls::Error> {
         let verified = self.webpki.verify_client_cert(cert, intermediates, now)?;
         let peer_id = PeerId::from_certificate(cert)?;
+        if let Some(authorizer) = &self.authorizer {
+            let authorized = authorizer
+                .authorize(cert, intermediates)
+                .map_err(|_| CertificateError::ApplicationVerificationFailure)?;
+            if authorized.node_id != peer_id {
+                return Err(CertificateError::ApplicationVerificationFailure.into());
+            }
+            return Ok(verified);
+        }
         if !self
             .members
             .read()
@@ -389,6 +417,7 @@ struct ExpectedServerVerifier {
     provider: Arc<CryptoProvider>,
     expected_peer: PeerId,
     members: Arc<RwLock<HashSet<PeerId>>>,
+    authorizer: Option<SharedAuthorizer>,
     rejection: DialRejection,
 }
 
@@ -414,6 +443,15 @@ impl ExpectedServerVerifier {
                 expected: self.expected_peer,
                 actual,
             });
+        }
+        if let Some(authorizer) = &self.authorizer {
+            let authorized = authorizer.authorize(cert, intermediates)?;
+            if authorized.node_id != actual {
+                return Err(TransportError::Authorization(
+                    "authorizer returned a different peer identity".to_owned(),
+                ));
+            }
+            return Ok(ServerCertVerified::assertion());
         }
         if !self
             .members

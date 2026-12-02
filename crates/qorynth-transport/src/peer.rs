@@ -48,6 +48,8 @@ pub enum TransportError {
     UnsupportedLocalKey,
     #[error("peer {0} is not an authorized member")]
     NotMember(PeerId),
+    #[error("peer authorization failed: {0}")]
+    Authorization(String),
     #[error("another authenticated connection to peer {0} was selected")]
     DuplicatePeer(PeerId),
     #[error("cannot derive a connection rank from the QUIC TLS session")]
@@ -272,10 +274,13 @@ impl PeerEndpoint {
         let key = (peer, connection.alpn);
         // Keep the membership read lock through registration so a handshake that raced
         // with removal cannot add a connection after set_members followed by revoke.
-        let members = self.config.read_members();
-        if !members.contains(&peer) {
-            connection.close(0u32.into(), b"peer is not a member");
-            return Err(TransportError::NotMember(peer));
+        // With a PeerAuthorizer, the handshake already enforced the cluster snapshot.
+        if !self.config.has_authorizer() {
+            let members = self.config.read_members();
+            if !members.contains(&peer) {
+                connection.close(0u32.into(), b"peer is not a member");
+                return Err(TransportError::NotMember(peer));
+            }
         }
 
         // Entries are keyed by peer and ALPN, so a signaling connection never displaces a

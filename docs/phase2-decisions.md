@@ -41,3 +41,10 @@ qorynth ca verify --chain node-leaf/cert.pem node-ca/cert.pem --root root/cert.p
 - 出力先は新規ディレクトリで、権限を `0700` とする。CA の PKCS#8 鍵ファイルは `0600`。出力形式は `--format pem|der|both`（既定は `both`）。読み込みは PEM と DER に対応し、既定出力の CA ディレクトリでは DER ファイルを優先する。
 - `issue` は `--spki` または `--csr` を指定する。`--tpm` で365日のプロファイル、`--seal-server-dns` で Seal サーバープロファイルを選ぶ。
 - `verify` の `--chain` は葉を先頭にした PEM バンドルまたは証明書ファイルの列を受け付ける。検証対象の期待値を渡すには `--node-id`、`--role`、`--cluster` を併用する。`inspect` は公開メタデータを表示する。
+
+## P2-5（第一段階）: 接続認可への統合
+
+- `qorynth-transport` に `PeerAuthorizer` トレイトを追加した。TLS チェーン検証の後に呼ばれ、`AuthorizedPeer { node_id, role }` を返す。authorizer を設定したエンドポイントでは、静的な `members` 集合の代わりにこれが認可の判断を行う（ハンドシェイク時・接続登録時の両方）。
+- `qorynth-node::authorizer::SnapshotAuthorizer` は、ピン留めした Root と中間 CA で `qorynth_pki::verify_leaf_chain` を実行し、`AuthorizationSnapshot` のうち**葉の DER 指紋**が Active で、NodeId・ロール・期限が一致する接続だけを許可する。失効（Revoked）や未登録の指紋は拒否する。
+- authorizer はスナップショットを `RwLock` 経由で共有するため、Raft 適用後に `set_snapshot` で差し替えれば、次のハンドシェイクから新しい認可が効く。既存接続の切断は `PeerEndpoint::revoke` で行う（P2-7）。
+- 統合テスト `crates/qorynth-node/tests/pki_authorization.rs`: 同一 CA が発行した未登録の葉（正規の証明書）が拒否されること、登録済みメンバー同士は接続できること、スナップショットで Revoked にしたメンバーが拒否されることを確認。

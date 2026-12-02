@@ -1,5 +1,6 @@
 //! Authenticated peer connections for Qorynth nodes.
 
+pub mod authorizer;
 pub mod candidates;
 pub mod connector;
 pub mod discovery;
