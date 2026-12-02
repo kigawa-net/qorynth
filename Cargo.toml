@@ -3,6 +3,7 @@ members = [
     "crates/qorynth-threshold",
     "crates/qorynth-tpm",
     "crates/qorynth-proto",
+    "crates/qorynth-consensus",
     "crates/qorynth-pki",
     "crates/qorynth-transport",
     "crates/qorynth-testkit",
@@ -24,6 +25,7 @@ p256 = { version = "0.13", default-features = false, features = ["arithmetic"] }
 pem = "3"
 postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
 qorynth-pki = { path = "crates/qorynth-pki" }
+qorynth-consensus = { path = "crates/qorynth-consensus" }
 qorynth-proto = { path = "crates/qorynth-proto" }
 qorynth-transport = { path = "crates/qorynth-transport" }
 quinn = { version = "0.11", default-features = false }

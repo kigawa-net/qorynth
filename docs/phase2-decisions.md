@@ -64,3 +64,19 @@ qorynth ca verify --chain node-leaf/cert.pem node-ca/cert.pem --root root/cert.p
   - Revoked にしたメンバーは次のハンドシェイクで拒否される。
   - CLI で init → member add → list → revoke が通り、log_id が単調増加する。
 - 制限: この段階のメンバーシップは**静的スナップショット**であり、Raft 同期（P2-4）と失効の自動伝播（P2-7）は未実装。パッケージの配布は帯域外（管理者がファイルを渡す）を前提とする。
+
+## P2-4（第一段階）: openraft によるメンバーシップ合意
+
+- 新規クレート `qorynth-consensus`。openraft 0.9（`storage-v2` 無効、`RaftStorage` 実装）を使う。
+- `AuthRegistry` は決定的な状態機械。`MembershipCommand { Add(AuthorizationEntry), Revoke{node_id}, RevokeFingerprint{fingerprint} }` をコミット log index とともに適用し、`AuthorizationSnapshot` の `log_id` を単調に更新する。同一コマンド列・同一順序なら全レプリカが同一状態になる（単体テストで確認）。
+- `MemoryStore` はインメモリの `RaftStorage` + `RaftLogReader` + `RaftSnapshotBuilder`（スナップショットは postcard 化した snapshot）。耐久性は無く、再起動で失われる（redb 実装は次段階）。
+- `RegistryNetwork` は同一プロセス内の `Raft` ハンドルへ直接 RPC を届ける（テスト・単一プロセス評価用）。QUIC RPC アダプタは未実装。
+- `MembershipNode`: `start` / `initialize_single` / `add_learner` / `change_membership` / `add_member` / `revoke` / `snapshot` / `wait_applied` / `shutdown`。
+- 検証:
+  - 3 voter を起動し、リーダー選出 → `Add` コミット → 全ノードが同一 `log_id`・同一状態に適用（`crates/qorynth-consensus/tests/cluster.rs`）。
+  - フォロワー 1 台を停止しても残り 2 台で `Revoke` をコミットできる（過半数維持）。
+  - **E2E**: Raft でコミットしたスナップショットを `SnapshotAuthorizer` に渡し、正規メンバー同士の mTLS 接続が成立、未コミットの正規証明書は拒否、コミット後にライブで認可される（`crates/qorynth-node/tests/raft_authorization.rs`）。
+- 制限:
+  - ストレージとネットワークはインメモリ／同一プロセス。耐久性・再起動復旧・ノード間 RPC（QUIC `qorynth-raft/1`）は未実装。
+  - スナップショット転送（InstallSnapshot）は未実装（ログ purge を行わないためテストでは未使用）。
+  - genesis の署名付き固定、learner→voter の運用フロー、失効の自動伝播（P2-7）は未着手。

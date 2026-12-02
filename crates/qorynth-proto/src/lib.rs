@@ -29,7 +29,9 @@ pub const ALPN_SIGNAL: &[u8] = b"qorynth-signal/1";
 pub const ALPN_SIGNAL_SYNC: &[u8] = b"qorynth-signal-sync/1";
 
 /// SHA-256 of a node's DER SubjectPublicKeyInfo, ordered by digest bytes.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
 pub struct NodeId([u8; 32]);
 
 impl NodeId {

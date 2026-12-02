@@ -1,0 +1,13 @@
+[package]
+name = "qorynth-consensus"
+edition.workspace = true
+publish = false
+
+[dependencies]
+postcard.workspace = true
+openraft = { version = "0.9.25", features = ["serde"] }
+qorynth-proto.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tracing.workspace = true

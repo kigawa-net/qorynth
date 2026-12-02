@@ -1,0 +1,163 @@
+use std::time::Duration;
+
+use openraft::ServerState;
+use qorynth_consensus::{MembershipNode, RegistryNetwork};
+use qorynth_proto::{
+    NodeId,
+    auth::{
+        AuthorizationEntry, AuthorizationSnapshot, CertFingerprint, CertRole, ClusterId,
+        MemberStatus,
+    },
+};
+
+fn id(byte: u8) -> NodeId {
+    NodeId::from_bytes([byte; 32])
+}
+
+fn snapshot() -> AuthorizationSnapshot {
+    AuthorizationSnapshot {
+        cluster: ClusterId::new("demo-cluster").unwrap(),
+        log_id: 0,
+        entries: Vec::new(),
+        issued_at_epoch_secs: 0,
+    }
+}
+
+fn entry(byte: u8) -> AuthorizationEntry {
+    AuthorizationEntry {
+        node_id: id(byte),
+        role: CertRole::Node,
+        status: MemberStatus::Active,
+        fingerprint: CertFingerprint([byte; 32]),
+        not_after_epoch_secs: u64::MAX,
+        added_at: 0,
+        log_id: 0,
+    }
+}
+
+async fn wait_for_leader(nodes: &[MembershipNode]) -> usize {
+    for _ in 0..400 {
+        for (index, node) in nodes.iter().enumerate() {
+            let metrics = node.metrics();
+            if metrics.current_leader == Some(node.id()) && metrics.state == ServerState::Leader {
+                return index;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("no leader elected");
+}
+
+async fn start_cluster() -> (RegistryNetwork, Vec<MembershipNode>) {
+    let network = RegistryNetwork::default();
+    let mut nodes = Vec::new();
+    for byte in [1u8, 2, 3] {
+        let node = MembershipNode::start(id(byte), snapshot(), &network)
+            .await
+            .expect("start node");
+        nodes.push(node);
+    }
+    nodes
+        .first()
+        .unwrap()
+        .initialize_single()
+        .await
+        .expect("initialize");
+    for node in nodes.iter().skip(1) {
+        nodes
+            .first()
+            .unwrap()
+            .add_learner(node.id())
+            .await
+            .expect("add learner");
+    }
+    let ids: Vec<NodeId> = nodes.iter().map(MembershipNode::id).collect();
+    nodes
+        .first()
+        .unwrap()
+        .change_membership(ids)
+        .await
+        .expect("promote voters");
+    (network, nodes)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_nodes_commit_membership_and_tolerate_one_failure() {
+    let (network, nodes) = start_cluster().await;
+    let leader = wait_for_leader(&nodes).await;
+
+    let response = nodes[leader]
+        .add_member(entry(10))
+        .await
+        .expect("add member");
+    assert!(response.applied);
+    let log_id = response.log_id;
+    assert!(log_id > 0);
+
+    for node in &nodes {
+        assert!(
+            node.wait_applied(log_id, Duration::from_secs(5)).await,
+            "node {} did not apply log {log_id}",
+            node.id()
+        );
+        let snapshot = node.snapshot();
+        assert_eq!(snapshot.log_id, log_id);
+        assert_eq!(
+            snapshot.get(&id(10)).map(|entry| entry.status),
+            Some(MemberStatus::Active)
+        );
+    }
+
+    // Stop one follower and commit a revocation with the remaining majority.
+    let failed = (leader + 1) % 3;
+    network.remove(nodes[failed].id());
+    nodes[failed].shutdown().await;
+
+    let response = nodes[leader].revoke(id(10)).await.expect("revoke member");
+    assert!(response.applied);
+    let revoke_log_id = response.log_id;
+
+    for (index, node) in nodes.iter().enumerate() {
+        if index == failed {
+            continue;
+        }
+        assert!(
+            node.wait_applied(revoke_log_id, Duration::from_secs(5))
+                .await,
+            "node {} did not apply revocation",
+            node.id()
+        );
+        assert_eq!(
+            node.snapshot().get(&id(10)).map(|entry| entry.status),
+            Some(MemberStatus::Revoked)
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn followers_apply_committed_writes() {
+    let (_network, nodes) = start_cluster().await;
+    let leader = wait_for_leader(&nodes).await;
+
+    let first = nodes[leader].add_member(entry(20)).await.expect("write");
+    let second = nodes[leader].add_member(entry(21)).await.expect("write");
+    assert!(second.log_id > first.log_id);
+
+    let follower = (leader + 1) % 3;
+    for node in nodes
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != follower)
+    {
+        assert!(
+            node.1
+                .wait_applied(second.log_id, Duration::from_secs(5))
+                .await
+        );
+    }
+    let follower_snapshot = nodes[follower].snapshot();
+    assert!(
+        follower_snapshot.log_id <= second.log_id,
+        "follower must not run ahead of the leader"
+    );
+}
