@@ -14,6 +14,7 @@ jobs:
       - name: Install stable Rust
         # GitHub の ubuntu-latest には rustup が入っているが、Forgejo の act
         # イメージには入っていない。どちらでも動くように自分で導入する。
+        # --profile minimal には rustfmt/clippy が含まれないので明示的に足す。
         run: |
           if ! command -v rustup >/dev/null 2>&1; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
@@ -22,6 +23,7 @@ jobs:
             export PATH="$HOME/.cargo/bin:$PATH"
           fi
           rustup toolchain install stable --profile minimal
+          rustup component add rustfmt clippy --toolchain stable
       - name: Check formatting
         run: cargo +stable fmt --all -- --check
       - name: Run Clippy
