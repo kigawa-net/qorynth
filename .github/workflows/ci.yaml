@@ -12,7 +12,16 @@ jobs:
       - name: Install TPM development libraries
         run: sudo apt-get update && sudo apt-get install -y libtss2-dev pkg-config
       - name: Install stable Rust
-        run: rustup toolchain install stable --profile minimal
+        # GitHub の ubuntu-latest には rustup が入っているが、Forgejo の act
+        # イメージには入っていない。どちらでも動くように自分で導入する。
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain stable
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal
       - name: Check formatting
         run: cargo +stable fmt --all -- --check
       - name: Run Clippy
