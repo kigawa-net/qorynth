@@ -10,7 +10,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install TPM development libraries
-        run: sudo apt-get update && sudo apt-get install -y libtss2-dev pkg-config
+        # bindgen は libclang を必要とする。GitHub の ubuntu-latest には入っているが
+        # Forgejo の act イメージには無い。
+        run: sudo apt-get update && sudo apt-get install -y libtss2-dev pkg-config libclang-dev clang
       - name: Install stable Rust
         # GitHub の ubuntu-latest には rustup が入っているが、Forgejo の act
         # イメージには入っていない。どちらでも動くように自分で導入する。
