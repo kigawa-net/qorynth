@@ -9,9 +9,12 @@ use std::{
 
 use clap::{Args, Subcommand};
 use qorynth_pki::inspect_certificate;
-use qorynth_proto::auth::{
-    AuthorizationEntry, AuthorizationSnapshot, CertFingerprint, CertRole, ClusterId,
-    ClusterPackage, IntermediateRef, MemberStatus, parse_node_id, parse_san_uri,
+use qorynth_proto::{
+    RingSigner,
+    auth::{
+        AuthorizationEntry, AuthorizationSnapshot, CertFingerprint, CertRole, ClusterId,
+        ClusterPackage, IntermediateRef, MemberStatus, parse_node_id, parse_san_uri,
+    },
 };
 use rustls_pki_types::CertificateDer;
 
@@ -105,7 +108,10 @@ impl ClusterArgs {
                     entries: Vec::new(),
                     issued_at_epoch_secs: now()?,
                 };
-                let package = ClusterPackage::new(cluster, root_der, refs, snapshot)?;
+                let mut package = ClusterPackage::new(cluster, root_der, refs, snapshot)?;
+                let key = read_ca_dir(&root_dir, "key", "PRIVATE KEY")?;
+                let signer = RingSigner::from_pkcs8(&key)?;
+                package.sign_genesis(&signer)?;
                 write_package(&out, &package)?;
                 println!("{}", out.display());
                 Ok(())
@@ -114,6 +120,13 @@ impl ClusterArgs {
                 let package = read_package(&package)?;
                 println!("cluster: {}", package.cluster);
                 println!("version: {}", package.version);
+                match package.verify_genesis() {
+                    Ok(genesis) => println!("genesis: valid (root {})", genesis.root),
+                    Err(qorynth_proto::auth::AuthError::MissingGenesis) => {
+                        println!("genesis: unsigned")
+                    }
+                    Err(error) => return Err(format!("invalid genesis: {error}").into()),
+                }
                 println!("log_id: {}", package.snapshot.log_id);
                 println!("root bytes: {}", package.root_der.len());
                 for intermediate in &package.intermediates {

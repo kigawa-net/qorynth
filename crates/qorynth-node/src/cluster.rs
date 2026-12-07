@@ -57,6 +57,28 @@ impl ClusterFile {
         })
     }
 
+    /// Load a package and require a valid root signature over the immutable genesis.
+    pub fn load_verified(path: impl AsRef<Path>) -> Result<Self, ClusterError> {
+        let file = Self::load(path)?;
+        file.verify_genesis()?;
+        Ok(file)
+    }
+
+    /// Decode a package and require a valid root signature over the immutable genesis.
+    pub fn from_bytes_verified(bytes: &[u8]) -> Result<Self, ClusterError> {
+        let file = Self::from_bytes(bytes)?;
+        file.verify_genesis()?;
+        Ok(file)
+    }
+
+    /// Verify the genesis signature when present; report [`AuthError::MissingGenesis`] if not.
+    pub fn verify_genesis(&self) -> Result<(), ClusterError> {
+        self.package
+            .verify_genesis()
+            .map(|_| ())
+            .map_err(ClusterError::Package)
+    }
+
     pub fn package(&self) -> &ClusterPackage {
         &self.package
     }

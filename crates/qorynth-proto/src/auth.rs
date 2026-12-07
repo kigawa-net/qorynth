@@ -2,11 +2,16 @@
 
 use std::{fmt, str::FromStr};
 
+use ring::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
+use rustls::pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::{NodeId, Role};
+use crate::{
+    NodeId, Role,
+    signed::{P256_SPKI_PREFIX, RecordSigner},
+};
 
 pub const JOIN_REQUEST_DOMAIN: &[u8] = b"qorynth/join-request/v1";
 pub const ISSUE_APPROVAL_DOMAIN: &[u8] = b"qorynth/issue-approval/v1";
@@ -198,7 +203,9 @@ impl AuthorizationSnapshot {
 }
 
 /// Current version of the on-disk cluster package format.
-pub const CLUSTER_PACKAGE_VERSION: u32 = 1;
+pub const CLUSTER_PACKAGE_VERSION: u32 = 2;
+
+const GENESIS_DOMAIN: &[u8] = b"qorynth/cluster-genesis/v1";
 
 /// One role-specific intermediate CA certificate in a cluster package.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -212,6 +219,29 @@ pub struct IntermediateRef {
 ///
 /// The package is public data: the root and intermediate certificates, the current
 /// authorization snapshot, and the format version. Private keys never belong in it.
+/// The immutable genesis fields of a cluster package.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ClusterGenesis {
+    pub cluster: ClusterId,
+    pub root: NodeId,
+    pub root_der: Vec<u8>,
+    pub intermediates: Vec<IntermediateRef>,
+}
+
+/// A root-signed commitment to [`ClusterGenesis`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SignedGenesis {
+    /// The exact postcard bytes of `ClusterGenesis`.
+    pub body: Vec<u8>,
+    /// The root CA's DER SubjectPublicKeyInfo.
+    pub spki: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+/// Portable cluster trust and authorization document.
+///
+/// The package is public data: the root and intermediate certificates, the current
+/// authorization snapshot, and the format version. Private keys never belong in it.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ClusterPackage {
     pub version: u32,
@@ -219,6 +249,8 @@ pub struct ClusterPackage {
     pub root_der: Vec<u8>,
     pub intermediates: Vec<IntermediateRef>,
     pub snapshot: AuthorizationSnapshot,
+    /// Optional root signature over the immutable genesis fields.
+    pub genesis: Option<SignedGenesis>,
 }
 
 impl ClusterPackage {
@@ -245,7 +277,60 @@ impl ClusterPackage {
             root_der,
             intermediates,
             snapshot,
+            genesis: None,
         })
+    }
+
+    /// The immutable fields covered by the genesis signature.
+    pub fn genesis_body(&self) -> Result<ClusterGenesis, AuthError> {
+        let root = NodeId::from_certificate(&CertificateDer::from(self.root_der.clone()))
+            .map_err(|_| AuthError::InvalidGenesis)?;
+        Ok(ClusterGenesis {
+            cluster: self.cluster.clone(),
+            root,
+            root_der: self.root_der.clone(),
+            intermediates: self.intermediates.clone(),
+        })
+    }
+
+    /// Sign the immutable genesis fields with the root CA key.
+    pub fn sign_genesis(&mut self, signer: &dyn RecordSigner) -> Result<(), AuthError> {
+        let body = self.genesis_body()?;
+        if NodeId::from_spki(signer.spki_der()) != body.root {
+            return Err(AuthError::InvalidGenesis);
+        }
+        let bytes = postcard::to_allocvec(&body).map_err(|_| AuthError::InvalidPackage)?;
+        let message = [GENESIS_DOMAIN, b"\0", bytes.as_slice()].concat();
+        let signature = signer
+            .sign(&message)
+            .map_err(|error| AuthError::Signing(error.to_string()))?;
+        self.genesis = Some(SignedGenesis {
+            body: bytes,
+            spki: signer.spki_der().to_vec(),
+            signature,
+        });
+        Ok(())
+    }
+
+    /// Verify the genesis signature and that it matches this package's immutable fields.
+    pub fn verify_genesis(&self) -> Result<ClusterGenesis, AuthError> {
+        let signed = self.genesis.as_ref().ok_or(AuthError::MissingGenesis)?;
+        let point = signed
+            .spki
+            .strip_prefix(P256_SPKI_PREFIX)
+            .filter(|point| point.len() == 65)
+            .ok_or(AuthError::InvalidGenesis)?;
+        let message = [GENESIS_DOMAIN, b"\0", signed.body.as_slice()].concat();
+        UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, point)
+            .verify(&message, &signed.signature)
+            .map_err(|_| AuthError::InvalidGenesis)?;
+        let body: ClusterGenesis =
+            postcard::from_bytes(&signed.body).map_err(|_| AuthError::InvalidGenesis)?;
+        let expected = self.genesis_body()?;
+        if body != expected || NodeId::from_spki(&signed.spki) != expected.root {
+            return Err(AuthError::InvalidGenesis);
+        }
+        Ok(body)
     }
 
     pub fn intermediate(&self, role: CertRole) -> Option<&[u8]> {
@@ -307,7 +392,7 @@ pub fn parse_node_id(id: &str) -> Result<NodeId, AuthError> {
     Ok(NodeId::from_bytes(bytes))
 }
 
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum AuthError {
     #[error("invalid cluster ID")]
     InvalidCluster,
@@ -321,6 +406,12 @@ pub enum AuthError {
     InvalidNodeId,
     #[error("invalid cluster package")]
     InvalidPackage,
+    #[error("cluster package has no genesis signature")]
+    MissingGenesis,
+    #[error("cluster genesis signature is invalid")]
+    InvalidGenesis,
+    #[error("cannot sign cluster genesis: {0}")]
+    Signing(String),
 }
 
 #[cfg(test)]
@@ -425,5 +516,55 @@ mod tests {
         for role in [CertRole::Bao, CertRole::Admin] {
             assert_eq!(Role::try_from(role), Err(AuthError::UnsupportedWireRole));
         }
+    }
+    #[test]
+    fn genesis_signature_round_trips_and_detects_tampering() {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256};
+
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("key");
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let certificate = params.self_signed(&key).expect("root certificate");
+        let signer = crate::RingSigner::from_pkcs8(&key.serialize_der()).expect("signer");
+
+        let cluster = ClusterId::new("signed-cluster").unwrap();
+        let snapshot = AuthorizationSnapshot {
+            cluster: cluster.clone(),
+            log_id: 0,
+            entries: Vec::new(),
+            issued_at_epoch_secs: 0,
+        };
+        let mut package =
+            ClusterPackage::new(cluster, certificate.der().to_vec(), Vec::new(), snapshot)
+                .expect("package");
+        assert_eq!(package.verify_genesis(), Err(AuthError::MissingGenesis));
+
+        package.sign_genesis(&signer).expect("sign");
+        let genesis = package.verify_genesis().expect("verify");
+        assert_eq!(
+            genesis.root,
+            NodeId::from_certificate(&CertificateDer::from(package.root_der.clone())).unwrap()
+        );
+
+        // The signature covers immutable genesis fields.
+        let mut changed_cluster = package.clone();
+        changed_cluster.cluster = ClusterId::new("other-cluster").unwrap();
+        assert_eq!(
+            changed_cluster.verify_genesis(),
+            Err(AuthError::InvalidGenesis)
+        );
+
+        let mut changed_root = package.clone();
+        changed_root.root_der.push(0);
+        assert_eq!(
+            changed_root.verify_genesis(),
+            Err(AuthError::InvalidGenesis)
+        );
+
+        let mut broken = package.clone();
+        if let Some(genesis) = &mut broken.genesis {
+            genesis.signature[0] ^= 0xff;
+        }
+        assert_eq!(broken.verify_genesis(), Err(AuthError::InvalidGenesis));
     }
 }

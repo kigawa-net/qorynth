@@ -1270,6 +1270,7 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "postcard",
+ "rcgen",
  "ring",
  "rustls",
  "serde",

@@ -123,4 +123,5 @@ fn cluster_package_tracks_members_and_revocations() {
     let inspect = success(&["cluster", "inspect", "--package", "cluster.pkg"], cwd);
     assert!(inspect.contains("cluster: demo-cluster"), "{inspect}");
     assert!(inspect.contains("members: 1"), "{inspect}");
+    assert!(inspect.contains("genesis: valid"), "{inspect}");
 }
