@@ -1,0 +1,92 @@
+# クラスタ運用手順
+
+対象: フェーズ2（ノード認証・クラスタメンバーシップ）時点の `qorynth` CLI と
+Raft メンバーシップレジストリ。秘密鍵は運用者の手元からのみ扱い、パッケージ配布物に
+含めない。
+
+## 1. ブートストラップ
+
+```sh
+# オフライン Root（署名専用マシンで実行）
+qorynth ca init --out-dir root
+qorynth ca intermediate create --root-dir root --role node --out-dir node-ca
+
+# 公開クラスタパッケージの作成（root/key.der から genesis に署名する）
+qorynth cluster init --cluster <id> \
+  --root-dir root --intermediate node=node-ca \
+  --out cluster.pkg
+qorynth cluster inspect --package cluster.pkg   # genesis: valid を確認
+```
+
+- `cluster.pkg` は公開データ（Root・中間 CA・認可スナップショット・genesis 署名）。
+  管理者が帯域外で配布する。秘密鍵は含まない。
+- `genesis: valid (root ...)` が出ること。不正・改ざんは `invalid genesis` で失敗する。
+- 創設メンバーは Raft の `initialize_single` で 1 台を voter にし、
+  `add_learner` → `change_membership` で 3 voter に拡大する
+  （`MembershipNode::{initialize_single, add_learner, change_membership}`）。
+
+## 2. メンバー追加（参加承認）
+
+```sh
+# 候補: 鍵を生成し SPKI を提出（TPM の場合は TpmIdentity::provision の SPKI）
+qorynth ca issue --intermediate-dir node-ca --role node --cluster <id> \
+  --spki candidate.spki --out-dir candidate-leaf
+
+# 承認者: 葉をパッケージに登録（fingerprint・期限・NodeId を記録）
+qorynth member add --package cluster.pkg --leaf candidate-leaf/cert.pem
+qorynth member list --package cluster.pkg
+```
+
+- Raft 運用では承認を `MembershipNode::add_member` でコミットし、
+  全 voter が `wait_applied` で適用してから候補を learner→voter に昇格する。
+- ノード側は `AuthorizationSync` がコミット済みスナップショットを自動で
+  `SnapshotAuthorizer` に反映する。手動 publish は不要。
+
+## 3. 失効
+
+```sh
+qorynth member revoke --package cluster.pkg --node-id <hex>
+# または --fingerprint <hex> で葉単位
+```
+
+- Raft 運用では `MembershipNode::revoke` をコミットする。
+  `publish_snapshot` / `AuthorizationSync` がそのピアの既存接続を
+  アプリケーションコード `0x300` で閉じ、以後のハンドシェイクを拒否する。
+- Signaling も `SignalServer::apply_snapshot` で Active 集合の更新と
+  Revoked 接続の切断（同じく `0x300`）を行う。
+
+## 4. 再起動と復旧
+
+- Raft ログ・状態機械は redb ファイル（`RedbStore`）に永続化する。
+  同じファイルで `start_persistent` すれば適用済み状態と `log_id` が復元され、
+  そのまま書き込みを継続できる。
+- 停止していたフォロワーは再起動後にリーダーから追いつく。
+  purge 済みログ欠落時は InstallSnapshot で状態転送される（`qorynth-raft/1`）。
+- フォロワー 1 台停止中も残り 2 台（3 voter の過半数）でコミットできる。
+
+## 5. 通信面の固定値
+
+- ALPN: `qorynth-p2p/1`（データ）、`qorynth-signal/1`、`qorynth-signal-sync/1`、
+  `qorynth-raft/1`（Raft RPC）。
+- Raft RPC は 1 本の双方向ストリームに postcard 1 メッセージ（上限 32 MiB）。
+  ピアの合意用アドレスは `QuicNetwork` の `NodeId → SocketAddr` 表に事前登録する
+  （追加予定の learner を含める）。
+- 両端が同時にダイヤルすると重複選択で片方が `DuplicatePeer` になる。
+  受理側が受け入れた接続を共有するため、敗者側は受理済み接続で再利用する。
+- Raft 設定の既定: heartbeat 200ms、election timeout 1〜2s。
+  スナップショット閾値は `start_quic_with_config` で調整する。
+
+## 6. 検証の対応表
+
+| 手順 | テスト |
+| --- | --- |
+| 3 voter の合意・1 台停止耐性 | `qorynth-consensus/tests/cluster.rs` |
+| 再起動復旧・フォロワー追従 | `qorynth-consensus/tests/persistence.rs` |
+| QUIC RPC での合意 | `qorynth-consensus/tests/quic_rpc.rs` |
+| スナップショット転送 | `qorynth-consensus/tests/quic_snapshot.rs` |
+| Raft コミット→mTLS 認可 | `qorynth-node/tests/raft_authorization.rs` |
+| 失効の既存接続切断 | `qorynth-node/tests/revocation.rs` |
+| 自動反映ループ | `qorynth-node/tests/authorization_sync.rs` |
+| Signal の失効反映 | `qorynth-signal/tests/revocation.rs` |
+| 3 voter + 候補の全行程 E2E | `qorynth-node/tests/cluster_e2e.rs` |
+| TPM 鍵の発行→認可（要 swtpm） | `qorynth-tpm/tests/tpm_issuance.rs`（`#[ignore]`、`TCTI` が必要） |

@@ -1318,7 +1318,9 @@ name = "qorynth-tpm"
 version = "0.0.0"
 dependencies = [
  "postcard",
+ "qorynth-pki",
  "qorynth-proto",
+ "rcgen",
  "ring",
  "rustls",
  "serde",

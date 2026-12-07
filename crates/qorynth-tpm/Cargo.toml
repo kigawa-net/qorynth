@@ -12,3 +12,7 @@ serde.workspace = true
 thiserror.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[dev-dependencies]
+qorynth-pki.workspace = true
+rcgen.workspace = true

@@ -149,3 +149,25 @@ qorynth ca verify --chain node-leaf/cert.pem node-ca/cert.pem --root root/cert.p
   - `qorynth-proto` の単体テストで、署名 → 検証、cluster/root_der/署名の改ざん検出、未署名の `MissingGenesis` を確認。
   - CLI テストで `cluster init` 後に `cluster inspect` が `genesis: valid` を出すことを確認。
 - 残: スナップショット自身の管理者署名（現状は genesis のみ。メンバー変更は Raft の合意で保護する）、`cluster bootstrap`（常駐ノードが無いため未実装）、learner→voter の自動化、3 ノード + 候補 1 台の swtpm E2E。
+
+## P2-8: 3 ノード + 候補 1 台の E2E と運用手順
+
+- `crates/qorynth-node/tests/cluster_e2e.rs`:
+  - 実 PKI（Root + node 中間 + 4 枚の葉）で 3 voter + 候補 1 台を起動。
+  - Raft 面は `Alpn::Raft` の QUIC（`start_quic`、ピア表に 4 台を事前登録）、
+    データ面は `Alpn::P2p` + `SnapshotAuthorizer` + `AuthorizationSync`。
+  - 全行程: `initialize_single` → learner 追加 → 3 voter 昇格 → 創設 3 件のコミット →
+    候補のデータ接続拒否 → 候補を learner 追加 → 承認コミット → 4 voter 昇格 →
+    候補のデータ接続成功 → 候補を revoke → 既存接続の切断と再接続拒否 →
+    残り voter 間の接続継続。
+- 注意点（はまりどころ）:
+  - Raft voter であっても認可スナップショット未登録のノードはデータ接続できない。
+    E2E では創設 3 台全員をコミットする必要がある（2 台だけでは 3 台目が拒否される）。
+  - `PeerEndpoint::accept` は最初に到着したハンドシェイクを返すため、
+    テストの接続ヘルパはリトライで相手を特定せず待つ構成にしている。
+- `crates/qorynth-tpm/tests/tpm_issuance.rs`（`#[ignore]`、 disposable swtpm + `TCTI` が必要）:
+  - TPM 鍵を provision → SPKI に葉を発行（TPM 用 365 日プロファイル）→
+    チェーン検証 → `AuthorizationEntry` を組んでスナップショットに載せるまでを確認。
+  - swtpm を起動できる環境で `TCTI=... cargo test -p qorynth-tpm -- --ignored` で実行する。
+- 運用手順を `docs/cluster-operations.md` に文書化（ブートストラップ・参加承認・失効・
+  再起動・固定値・検証の対応表）。
