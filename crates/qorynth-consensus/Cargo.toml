@@ -8,10 +8,13 @@ postcard.workspace = true
 redb = "5.0.0"
 openraft = { version = "0.9.25", features = ["serde"] }
 qorynth-proto.workspace = true
+qorynth-transport.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
+qorynth-transport = { workspace = true, features = ["test-util"] }
+rustls.workspace = true
 tempfile.workspace = true

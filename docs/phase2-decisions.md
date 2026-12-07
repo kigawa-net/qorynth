@@ -104,3 +104,17 @@ qorynth ca verify --chain node-leaf/cert.pem node-ca/cert.pem --root root/cert.p
 - 使い方: Raft がメンバーシップ変更をコミットしたら、そのスナップショットを `publish_snapshot` に渡す（`MembershipNode::snapshot()`）。ポーリングまたは変更通知で反映する。
 - 検証（`crates/qorynth-node/tests/revocation.rs`）: A↔B 接続中に B を Revoked にしたスナップショットを publish すると、既存接続が閉じ、以後の B→A の新規ハンドシェイクも拒否される。
 - 残: Signaling への失効反映（Signal は Raft に参加しないため、認可スナップショットの購読経路が未実装）。ノード側の自動反映ループ（watch/mpsc）も未実装で、現状は呼び出し側が publish する。
+
+## P2-4（第三段階）: QUIC RPC とスナップショット転送
+
+- ALPN `qorynth-raft/1`（`qorynth_proto::ALPN_RAFT`、`qorynth_transport::Alpn::Raft`）を追加した。
+- `crates/qorynth-consensus/src/rpc.rs`:
+  - `RaftRpc` / `RaftRpcResponse`（postcard）。AppendEntries・Vote・InstallSnapshot の 3 種を 1 本の双方向ストリームで運ぶ（1 RPC = 1 ストリーム、上限 32 MiB）。
+  - `QuicNetwork`: `RaftNetworkFactory` 実装。`NodeId → SocketAddr` の表を持ち、ピアへ `Alpn::Raft` で接続する。接続はキャッシュし、失敗時は 1 回だけ再接続する。
+  - `RaftRpcServer`: `PeerEndpoint::accept` で受け、`Raft::append_entries` / `vote` / `install_snapshot` へ振り分ける。
+- 双方向ダイヤル対策: 両端が同時に接続すると transport の重複選択で片方が `DuplicatePeer` になる。受理側は受け入れた接続を `QuicNetwork` と共有するため、敗者側は受理済み接続を再利用して RPC を送れる（`SharedConnections`）。
+- `MembershipNode::start_quic` / `start_quic_with_config`: 専用の `PeerEndpoint`（`Alpn::Raft` のみ）で Raft を開始し、RPC サーバも同時に起動する。`default_config()` と `Config` 注入でスナップショット閾値を調整できる。
+- 検証:
+  - `tests/quic_rpc.rs`: 3 ノードが実際の UDP/QUIC でリーダー選出 → learner 追加 → voter 昇格 → `Add` コミット → 全ノードが同一状態に適用。
+  - `tests/quic_snapshot.rs`: スナップショット閾値を下げてログを purge した後、空の learner を追加すると **InstallSnapshot で追いつく**（状態機械が復元される）。
+- 残: Signaling（Raft 非参加）への認可スナップショット配布、ノードの自動反映ループ、genesis の署名固定、learner→voter の運用自動化。

@@ -34,6 +34,8 @@ pub enum Alpn {
     Signal,
     /// Signaling-server replication connections (`qorynth-signal-sync/1`).
     SignalSync,
+    /// Membership Raft RPCs (`qorynth-raft/1`).
+    Raft,
 }
 
 impl Alpn {
@@ -42,12 +44,13 @@ impl Alpn {
             Self::P2p => qorynth_proto::ALPN_P2P,
             Self::Signal => qorynth_proto::ALPN_SIGNAL,
             Self::SignalSync => qorynth_proto::ALPN_SIGNAL_SYNC,
+            Self::Raft => qorynth_proto::ALPN_RAFT,
         }
     }
 
     /// Map a negotiated protocol name back to a known protocol.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        [Self::P2p, Self::Signal, Self::SignalSync]
+        [Self::P2p, Self::Signal, Self::SignalSync, Self::Raft]
             .into_iter()
             .find(|alpn| alpn.as_bytes() == bytes)
     }

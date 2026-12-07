@@ -27,6 +27,7 @@ use sha2::{Digest, Sha256};
 pub const ALPN_P2P: &[u8] = b"qorynth-p2p/1";
 pub const ALPN_SIGNAL: &[u8] = b"qorynth-signal/1";
 pub const ALPN_SIGNAL_SYNC: &[u8] = b"qorynth-signal-sync/1";
+pub const ALPN_RAFT: &[u8] = b"qorynth-raft/1";
 
 /// SHA-256 of a node's DER SubjectPublicKeyInfo, ordered by digest bytes.
 #[derive(

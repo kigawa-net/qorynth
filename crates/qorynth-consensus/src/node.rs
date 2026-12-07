@@ -1,19 +1,21 @@
 //! Single-process membership node wiring storage, network, and Raft.
 
-use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
 use openraft::{
-    BasicNode, Config, Raft, RaftMetrics, RaftStorage,
+    BasicNode, Config, Raft, RaftMetrics, RaftNetworkFactory, RaftStorage,
     error::{ClientWriteError, InitializeError, RaftError},
 };
 use qorynth_proto::{
     NodeId,
     auth::{AuthorizationEntry, AuthorizationSnapshot},
 };
+use qorynth_transport::PeerEndpoint;
 
 use crate::{
     network::RegistryNetwork,
     registry::AuthRegistry,
+    rpc::{QuicNetwork, RaftRpcServer},
     store::MemoryStore,
     store_redb::RedbStore,
     types::{MembershipCommand, MembershipResponse, TypeConfig},
@@ -38,6 +40,7 @@ pub struct MembershipNode {
     id: NodeId,
     raft: Raft<TypeConfig>,
     snapshots: Arc<dyn SnapshotSource>,
+    server: Option<RaftRpcServer>,
 }
 
 impl MembershipNode {
@@ -50,25 +53,82 @@ impl MembershipNode {
     where
         S: RaftStorage<TypeConfig> + SnapshotSource + Clone,
     {
-        let config = Arc::new(
-            Config {
-                cluster_name: "qorynth-membership".to_owned(),
-                heartbeat_interval: 200,
-                election_timeout_min: 1000,
-                election_timeout_max: 2000,
-                ..Default::default()
-            }
-            .validate()?,
-        );
+        let node = Self::start_raft(id, store, network.clone(), Self::default_config()).await?;
+        network.register(id, node.raft.clone());
+        Ok(node)
+    }
+
+    /// Raft configuration used by the start helpers.
+    pub fn default_config() -> Config {
+        Config {
+            cluster_name: "qorynth-membership".to_owned(),
+            heartbeat_interval: 200,
+            election_timeout_min: 1000,
+            election_timeout_max: 2000,
+            ..Default::default()
+        }
+    }
+
+    /// Start Raft over an arbitrary store and network backend.
+    async fn start_raft<S, N>(
+        id: NodeId,
+        store: S,
+        network: N,
+        config: Config,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>>
+    where
+        S: RaftStorage<TypeConfig> + SnapshotSource + Clone,
+        N: RaftNetworkFactory<TypeConfig>,
+    {
+        let config = Arc::new(config.validate()?);
         let snapshots: Arc<dyn SnapshotSource> = Arc::new(store.clone());
         let (log_store, state_machine) = openraft::storage::Adaptor::new(store);
-        let raft = Raft::new(id, config, network.clone(), log_store, state_machine).await?;
-        network.register(id, raft.clone());
+        let raft = Raft::new(id, config, network, log_store, state_machine).await?;
         Ok(Self {
             id,
             raft,
             snapshots,
+            server: None,
         })
+    }
+
+    /// Start a durable member that exchanges Raft RPCs with peers over QUIC.
+    ///
+    /// `endpoint` must accept [`qorynth_transport::Alpn::Raft`] and trust every node in
+    /// `peers`. RPCs arriving on the endpoint are served until the node is shut down.
+    pub async fn start_quic<S>(
+        id: NodeId,
+        store: S,
+        endpoint: &PeerEndpoint,
+        peers: impl IntoIterator<Item = (NodeId, SocketAddr)>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>>
+    where
+        S: RaftStorage<TypeConfig> + SnapshotSource + Clone,
+    {
+        Self::start_quic_with_config(id, store, endpoint, peers, Self::default_config()).await
+    }
+
+    /// Start a QUIC member with an explicit Raft configuration (for snapshot thresholds
+    /// and other deployment tuning).
+    pub async fn start_quic_with_config<S>(
+        id: NodeId,
+        store: S,
+        endpoint: &PeerEndpoint,
+        peers: impl IntoIterator<Item = (NodeId, SocketAddr)>,
+        config: Config,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>>
+    where
+        S: RaftStorage<TypeConfig> + SnapshotSource + Clone,
+    {
+        let network = QuicNetwork::new(endpoint.clone(), peers);
+        let connections = network.shared_connections();
+        let mut node = Self::start_raft(id, store, network, config).await?;
+        node.server = Some(RaftRpcServer::start(
+            endpoint.clone(),
+            node.raft.clone(),
+            connections,
+        ));
+        Ok(node)
     }
 
     /// Start an in-memory member with the given initial snapshot.
@@ -152,8 +212,11 @@ impl MembershipNode {
         self.snapshots.snapshot()
     }
 
-    /// Stop the Raft core task.
+    /// Stop serving Raft RPCs and the Raft core task.
     pub async fn shutdown(&self) {
+        if let Some(server) = &self.server {
+            server.abort();
+        }
         let _ = self.raft.shutdown().await;
     }
 

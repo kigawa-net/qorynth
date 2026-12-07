@@ -8,12 +8,13 @@
 //! entries into an [`AuthorizationSnapshot`](qorynth_proto::auth::AuthorizationSnapshot) that
 //! the transport authorizer can consume.
 //!
-//! The current storage and network are in-memory: one process, tests, and evaluation. A redb
-//! log store and QUIC RPC will replace them for deployment.
+//! Storage is either in-memory ([`MemoryStore`]) or durable ([`RedbStore`]). RPCs can travel
+//! in-process ([`RegistryNetwork`]) or over QUIC ([`QuicNetwork`] with [`RaftRpcServer`]).
 
 pub mod network;
 pub mod node;
 pub mod registry;
+pub mod rpc;
 pub mod store;
 pub mod store_redb;
 pub mod types;
@@ -21,6 +22,7 @@ pub mod types;
 pub use network::RegistryNetwork;
 pub use node::{ConsensusError, MembershipNode, SnapshotSource};
 pub use registry::AuthRegistry;
+pub use rpc::{QuicNetwork, RaftRpc, RaftRpcResponse, RaftRpcServer};
 pub use store::MemoryStore;
 pub use store_redb::RedbStore;
 pub use types::{MembershipCommand, MembershipResponse, TypeConfig};
