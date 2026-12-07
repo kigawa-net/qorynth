@@ -4,6 +4,7 @@ edition.workspace = true
 
 [dependencies]
 bytes.workspace = true
+qorynth-consensus.workspace = true
 qorynth-pki.workspace = true
 qorynth-proto.workspace = true
 qorynth-transport.workspace = true
@@ -18,7 +19,6 @@ tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
-qorynth-consensus.workspace = true
 rcgen.workspace = true
 tempfile.workspace = true
 qorynth-signal = { path = "../qorynth-signal" }

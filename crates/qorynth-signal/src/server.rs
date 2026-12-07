@@ -13,8 +13,9 @@ use std::{
 use bytes::BytesMut;
 use qorynth_proto::{
     ClientMsg, FrameError, NodeId, ProtocolConfig, RejectReason, ServerMsg, SignatureError,
-    SignedAccept, SignedConnect, SyncMsg, decode_frame, encode_frame, verify_accept,
-    verify_connect,
+    SignedAccept, SignedConnect, SyncMsg,
+    auth::{AuthorizationSnapshot, MemberStatus},
+    decode_frame, encode_frame, verify_accept, verify_connect,
 };
 use qorynth_transport::{
     Alpn, AuthenticatedConnection, PeerEndpoint, PeerEndpointConfig, RecvStream, SendStream,
@@ -104,8 +105,15 @@ impl Drop for SubscriptionGuard {
     }
 }
 
+/// Application close code used when a member is revoked while connected.
+pub const REVOCATION_CLOSE_CODE: u32 = 0x300;
+
 /// A bound Signaling server. Use [`SignalServer::bind`] to learn the port, then
 /// [`SignalServer::serve`]; [`SignalServer::run`] does both.
+///
+/// Cloning is cheap: clones share the endpoint and server state, so a control handle can
+/// update membership while another task serves.
+#[derive(Clone)]
 pub struct SignalServer {
     endpoint: PeerEndpoint,
     shared: Arc<Shared>,
@@ -189,6 +197,40 @@ impl SignalServer {
         self.endpoint.local_peer_id()
     }
 
+    /// The endpoint used for signaling, for example to close revoked connections or to
+    /// install an authorizer with [`crate::SignalServer::apply_snapshot`] callers.
+    pub fn endpoint(&self) -> &PeerEndpoint {
+        &self.endpoint
+    }
+
+    /// Replace the signaling membership with the active entries of `snapshot` and close
+    /// connections to revoked members.
+    ///
+    /// When the endpoint uses a [`qorynth_transport::PeerAuthorizer`], update that
+    /// authorizer separately (for example with `qorynth_node::authorizer::publish_snapshot`);
+    /// this method updates the target-membership set and closes existing connections.
+    pub fn apply_snapshot(&self, snapshot: &AuthorizationSnapshot) -> usize {
+        let active: Vec<NodeId> = snapshot
+            .entries
+            .iter()
+            .filter(|entry| entry.status == MemberStatus::Active)
+            .map(|entry| entry.node_id)
+            .collect();
+        self.shared.cfg.endpoint.set_members(active);
+        let revoked: Vec<NodeId> = snapshot
+            .entries
+            .iter()
+            .filter(|entry| entry.status == MemberStatus::Revoked)
+            .map(|entry| entry.node_id)
+            .collect();
+        let count = revoked.len();
+        for node_id in revoked {
+            self.endpoint
+                .revoke(node_id, VarInt::from_u32(REVOCATION_CLOSE_CODE));
+        }
+        count
+    }
+
     /// Bind and serve until `shutdown` completes.
     pub async fn run(
         cfg: SignalConfig,
@@ -198,8 +240,9 @@ impl SignalServer {
     }
 
     /// Accept connections until `shutdown` completes, then close everything.
-    pub async fn serve(self, shutdown: impl Future<Output = ()>) -> Result<(), SignalError> {
-        let Self { endpoint, shared } = self;
+    pub async fn serve(&self, shutdown: impl Future<Output = ()>) -> Result<(), SignalError> {
+        let endpoint = self.endpoint.clone();
+        let shared = self.shared.clone();
         tokio::pin!(shutdown);
         let mut tasks: JoinSet<()> = JoinSet::new();
         if let Some(mesh) = shared.mesh.get() {

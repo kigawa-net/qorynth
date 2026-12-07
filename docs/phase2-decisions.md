@@ -118,3 +118,18 @@ qorynth ca verify --chain node-leaf/cert.pem node-ca/cert.pem --root root/cert.p
   - `tests/quic_rpc.rs`: 3 ノードが実際の UDP/QUIC でリーダー選出 → learner 追加 → voter 昇格 → `Add` コミット → 全ノードが同一状態に適用。
   - `tests/quic_snapshot.rs`: スナップショット閾値を下げてログを purge した後、空の learner を追加すると **InstallSnapshot で追いつく**（状態機械が復元される）。
 - 残: Signaling（Raft 非参加）への認可スナップショット配布、ノードの自動反映ループ、genesis の署名固定、learner→voter の運用自動化。
+
+## P2-7（第二段階）: 自動反映ループと Signaling への反映
+
+- `qorynth_node::membership::AuthorizationSync` を追加した。
+  - `MembershipNode` の Raft メトリクス（`watch`）を購読し、コミット済み `log_id` が進むたびに `publish_snapshot` を呼ぶ。初期スナップショットも起動直後に 1 回反映する。
+  - 呼び出し側が明示的に publish する必要がなくなった。`Drop`/`abort` で停止する。
+- `qorynth-node` は `qorynth-consensus` を通常依存に変更した（従来はテストのみ）。
+- Signaling への反映:
+  - `SignalServer` を `Clone` にし、`serve` を `&self` に変更した（制御ハンドルを残したまま配信できる）。
+  - `SignalServer::endpoint()` と `SignalServer::apply_snapshot(&AuthorizationSnapshot)` を追加。Active の集合を転送先メンバーシップへ反映し、Revoked の既存接続を `0x300`（`REVOCATION_CLOSE_CODE`）で閉じる。
+  - エンドポイントが `PeerAuthorizer` を使う場合、authorizer 側は呼び出し側が `publish_snapshot` などで更新する（Signal クレートは node に依存しないため）。
+- 検証:
+  - `crates/qorynth-node/tests/authorization_sync.rs`: 単一ノード Raft で B を Revoke すると、**手動 publish なしで** B の既存接続が閉じ、以後のハンドシェイクも拒否される。
+  - `crates/qorynth-signal/tests/revocation.rs`: `apply_snapshot` で A を Revoke すると A の Signal 接続が閉じ、再接続が拒否され、B は接続できる。
+- 残: Signal の authorizer とノードの認可スナップショットを 1 つの配布経路で同期する運用（現状は制御側が両方を更新する）、genesis の署名固定、learner→voter の自動化、3 ノード + 候補 1 台の swtpm E2E。

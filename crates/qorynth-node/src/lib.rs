@@ -5,6 +5,7 @@ pub mod candidates;
 pub mod cluster;
 pub mod connector;
 pub mod discovery;
+pub mod membership;
 pub mod puncher;
 pub mod signal_client;
 pub mod state_store;
