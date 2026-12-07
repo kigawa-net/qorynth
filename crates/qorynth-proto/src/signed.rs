@@ -216,14 +216,14 @@ fn signing_message(domain: &[u8], body: &[u8]) -> Vec<u8> {
     [domain, b"\0", body].concat()
 }
 
-fn public_key(spki: &[u8]) -> Result<&[u8], SignatureError> {
+pub(crate) fn public_key(spki: &[u8]) -> Result<&[u8], SignatureError> {
     match spki.strip_prefix(P256_SPKI_PREFIX) {
         Some(point) if point.len() == 65 && point.starts_with(&[4]) => Ok(point),
         _ => Err(SignatureError::InvalidSpki),
     }
 }
 
-fn sign_body(
+pub(crate) fn sign_body(
     domain: &[u8],
     body: &[u8],
     sender: NodeId,
@@ -240,7 +240,7 @@ fn sign_body(
     Ok((spki.to_vec(), signature))
 }
 
-fn verify_body<T: DeserializeOwned>(
+pub(crate) fn verify_body<T: DeserializeOwned>(
     domain: &[u8],
     body: &[u8],
     spki: &[u8],

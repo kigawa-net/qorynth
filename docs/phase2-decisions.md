@@ -171,3 +171,19 @@ qorynth ca verify --chain node-leaf/cert.pem node-ca/cert.pem --root root/cert.p
   - swtpm を起動できる環境で `TCTI=... cargo test -p qorynth-tpm -- --ignored` で実行する。
 - 運用手順を `docs/cluster-operations.md` に文書化（ブートストラップ・参加承認・失効・
   再起動・固定値・検証の対応表）。
+
+## P2-6（第三段階）: 参加承認フロー（request/approve）
+
+- `qorynth_proto::auth` に `JoinRequestBody`（cluster・role・SPKI・nonce・要求時刻）と
+  `SignedJoinRequest` を追加。`qorynth/join-request/v1` ドメインで候補鍵自身が署名し、
+  `sign_join_request` / `verify_join_request` で作成・検証する（署名は登録鍵の保有証明を兼ねる）。
+- CLI:
+  - `member request --cluster <id> --role <role> (--key-out <key> | --key <key>) --out <req>`:
+    鍵の生成または読み込み、要求の署名と PEM（`JOIN REQUEST`）出力。秘密鍵は 0600。
+  - `member approve --package <pkg> --request <req> --intermediate-dir <dir> --out <leaf> [--tpm] [--role <role>]`:
+    署名検証、パッケージの cluster との一致確認、葉の発行（PEM 出力）、
+    スナップショットへの登録を一括で行う。`--tpm` で 365 日プロファイル。
+- `member add` は残し、従来手順（`ca issue` で発行済みの葉）の直接登録に使う。
+  登録処理は `register_leaf` に共通化し、葉の cluster とパッケージの一致も検査する。
+- 検証: `qorynth-cli/tests/cluster.rs` に request→approve→list の正常系、
+  別クラスタ要求と改ざん要求の拒否、既存鍵の再利用を追加。

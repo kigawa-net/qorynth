@@ -1202,6 +1202,7 @@ dependencies = [
  "pem",
  "qorynth-pki",
  "qorynth-proto",
+ "rand 0.9.5",
  "rcgen",
  "rustls-pki-types",
  "tempfile",

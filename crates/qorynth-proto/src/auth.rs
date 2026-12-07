@@ -354,6 +354,69 @@ impl ClusterPackage {
     }
 }
 
+/// A candidate's request to join a cluster.
+///
+/// Signed with the candidate's own key, which also proves possession of the key being
+/// registered. The operator verifies the request, issues a leaf, and records the entry.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct JoinRequestBody {
+    pub cluster: ClusterId,
+    pub role: CertRole,
+    /// DER SubjectPublicKeyInfo of the candidate's key.
+    pub spki: Vec<u8>,
+    /// Fresh random value chosen by the candidate.
+    pub nonce: [u8; 16],
+    pub requested_at_epoch_secs: u64,
+}
+
+/// A signed [`JoinRequestBody`] with the exact postcard bytes covered by the signature.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SignedJoinRequest {
+    /// The exact postcard bytes of `JoinRequestBody`.
+    pub body: Vec<u8>,
+    /// The candidate's DER SubjectPublicKeyInfo.
+    pub spki: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+impl SignedJoinRequest {
+    pub fn encode(&self) -> Result<Vec<u8>, crate::signed::SignatureError> {
+        Ok(postcard::to_allocvec(self)?)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, crate::signed::SignatureError> {
+        Ok(postcard::from_bytes(bytes)?)
+    }
+}
+
+/// Sign a join request. The signer must hold the key named by `body.spki`.
+pub fn sign_join_request(
+    body: &JoinRequestBody,
+    signer: &dyn RecordSigner,
+) -> Result<SignedJoinRequest, crate::signed::SignatureError> {
+    let bytes = postcard::to_allocvec(body)?;
+    let sender = NodeId::from_spki(&body.spki);
+    let (spki, signature) = crate::signed::sign_body(JOIN_REQUEST_DOMAIN, &bytes, sender, signer)?;
+    Ok(SignedJoinRequest {
+        body: bytes,
+        spki,
+        signature,
+    })
+}
+
+/// Verify the signature and bind the decoded request to the signing key.
+pub fn verify_join_request(
+    request: &SignedJoinRequest,
+) -> Result<JoinRequestBody, crate::signed::SignatureError> {
+    crate::signed::verify_body(
+        JOIN_REQUEST_DOMAIN,
+        &request.body,
+        &request.spki,
+        &request.signature,
+        |body: &JoinRequestBody| NodeId::from_spki(&body.spki),
+    )
+}
+
 pub fn san_uri(cluster: &ClusterId, role: CertRole, node_id: &NodeId) -> String {
     format!("qorynth://{cluster}/{role}/{node_id}")
 }
@@ -566,5 +629,42 @@ mod tests {
             genesis.signature[0] ^= 0xff;
         }
         assert_eq!(broken.verify_genesis(), Err(AuthError::InvalidGenesis));
+    }
+
+    #[test]
+    fn join_request_round_trips_and_detects_tampering() {
+        use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256};
+
+        use crate::signed::SignatureError;
+
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("key");
+        let signer = crate::RingSigner::from_pkcs8(&key.serialize_der()).expect("signer");
+        let body = JoinRequestBody {
+            cluster: ClusterId::new("join-cluster").unwrap(),
+            role: CertRole::Node,
+            spki: key.public_key_der(),
+            nonce: [7; 16],
+            requested_at_epoch_secs: 1_700_000_000,
+        };
+        let signed = sign_join_request(&body, &signer).expect("sign");
+        assert_eq!(verify_join_request(&signed).expect("verify"), body);
+
+        // The signature covers the whole body.
+        let mut tampered: JoinRequestBody = postcard::from_bytes(&signed.body).unwrap();
+        tampered.role = CertRole::Admin;
+        let mut swapped = signed.clone();
+        swapped.body = postcard::to_allocvec(&tampered).unwrap();
+        assert!(matches!(
+            verify_join_request(&swapped),
+            Err(SignatureError::InvalidSignature)
+        ));
+
+        // A different key cannot claim this SPKI.
+        let other = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("key");
+        let other_signer = crate::RingSigner::from_pkcs8(&other.serialize_der()).expect("signer");
+        assert!(matches!(
+            sign_join_request(&body, &other_signer),
+            Err(SignatureError::IdentityMismatch)
+        ));
     }
 }

@@ -125,3 +125,156 @@ fn cluster_package_tracks_members_and_revocations() {
     assert!(inspect.contains("members: 1"), "{inspect}");
     assert!(inspect.contains("genesis: valid"), "{inspect}");
 }
+
+#[test]
+fn join_request_approve_flow_admits_a_candidate() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let cwd = tmp.path();
+
+    success(&["ca", "init", "--out-dir", "root"], cwd);
+    success(
+        &[
+            "ca",
+            "intermediate",
+            "create",
+            "--root-dir",
+            "root",
+            "--role",
+            "node",
+            "--out-dir",
+            "node-ca",
+        ],
+        cwd,
+    );
+    success(
+        &[
+            "cluster",
+            "init",
+            "--cluster",
+            "demo-cluster",
+            "--root-dir",
+            "root",
+            "--intermediate",
+            "node=node-ca",
+            "--out",
+            "cluster.pkg",
+        ],
+        cwd,
+    );
+
+    // The candidate generates a key and signs a join request.
+    let requested = success(
+        &[
+            "member",
+            "request",
+            "--cluster",
+            "demo-cluster",
+            "--role",
+            "node",
+            "--key-out",
+            "candidate.key",
+            "--out",
+            "candidate.joinreq",
+        ],
+        cwd,
+    );
+    let node_id = requested
+        .split_whitespace()
+        .next()
+        .expect("node id")
+        .to_owned();
+
+    // Reusing the existing key produces the same node ID.
+    let reused = success(
+        &[
+            "member",
+            "request",
+            "--cluster",
+            "demo-cluster",
+            "--role",
+            "node",
+            "--key",
+            "candidate.key",
+            "--out",
+            "candidate2.joinreq",
+        ],
+        cwd,
+    );
+    assert!(reused.starts_with(&node_id), "{reused}");
+
+    // The operator verifies the request, issues the leaf, and admits the member.
+    let approved = success(
+        &[
+            "member",
+            "approve",
+            "--package",
+            "cluster.pkg",
+            "--request",
+            "candidate.joinreq",
+            "--intermediate-dir",
+            "node-ca",
+            "--out",
+            "candidate-leaf.pem",
+        ],
+        cwd,
+    );
+    assert!(approved.starts_with(&node_id), "{approved}");
+    assert!(approved.contains("active log_id=1"), "{approved}");
+
+    let list = success(&["member", "list", "--package", "cluster.pkg"], cwd);
+    assert!(list.contains(&node_id) && list.contains("active"), "{list}");
+
+    // A request for another cluster is refused.
+    success(
+        &[
+            "member",
+            "request",
+            "--cluster",
+            "other-cluster",
+            "--role",
+            "node",
+            "--key-out",
+            "other.key",
+            "--out",
+            "other.joinreq",
+        ],
+        cwd,
+    );
+    let output = run(
+        &[
+            "member",
+            "approve",
+            "--package",
+            "cluster.pkg",
+            "--request",
+            "other.joinreq",
+            "--intermediate-dir",
+            "node-ca",
+            "--out",
+            "other-leaf.pem",
+        ],
+        cwd,
+    );
+    assert!(!output.status.success(), "wrong-cluster request must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("demo-cluster"), "{stderr}");
+
+    // A tampered request is refused.
+    fs::write(cwd.join("candidate.joinreq"), b"tampered").expect("tamper");
+    let output = run(
+        &[
+            "member",
+            "approve",
+            "--package",
+            "cluster.pkg",
+            "--request",
+            "candidate.joinreq",
+            "--intermediate-dir",
+            "node-ca",
+            "--out",
+            "tampered-leaf.pem",
+        ],
+        cwd,
+    );
+    assert!(!output.status.success(), "tampered request must fail");
+}

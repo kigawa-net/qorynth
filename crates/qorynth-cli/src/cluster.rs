@@ -8,14 +8,16 @@ use std::{
 };
 
 use clap::{Args, Subcommand};
-use qorynth_pki::inspect_certificate;
+use qorynth_pki::{IntermediateCa, LeafProfile, LeafSubject, LeafValidity, inspect_certificate};
 use qorynth_proto::{
-    RingSigner,
+    NodeId, RecordSigner, RingSigner,
     auth::{
         AuthorizationEntry, AuthorizationSnapshot, CertFingerprint, CertRole, ClusterId,
-        ClusterPackage, IntermediateRef, MemberStatus, parse_node_id, parse_san_uri,
+        ClusterPackage, IntermediateRef, JoinRequestBody, MemberStatus, SignedJoinRequest,
+        parse_node_id, parse_san_uri, sign_join_request, verify_join_request,
     },
 };
+use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256};
 use rustls_pki_types::CertificateDer;
 
 use crate::ca::{read_ca_dir, read_one};
@@ -64,6 +66,40 @@ enum MemberCommand {
         #[arg(long)]
         leaf: PathBuf,
         /// Overrides the role taken from the certificate SAN.
+        #[arg(long)]
+        role: Option<CertRole>,
+    },
+    /// Create a signed join request with a new or existing key.
+    Request {
+        #[arg(long)]
+        cluster: ClusterId,
+        #[arg(long)]
+        role: CertRole,
+        /// Existing PKCS#8 private key (DER or PEM). A new key is generated if absent.
+        #[arg(long)]
+        key: Option<PathBuf>,
+        /// Where to write the generated private key (PEM). Required when --key is absent.
+        #[arg(long, required_unless_present = "key")]
+        key_out: Option<PathBuf>,
+        /// Where to write the signed request (PEM "JOIN REQUEST").
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Verify a join request, issue its leaf, and authorize it in the package.
+    Approve {
+        #[arg(long)]
+        package: PathBuf,
+        #[arg(long)]
+        request: PathBuf,
+        #[arg(long)]
+        intermediate_dir: PathBuf,
+        /// Where to write the issued leaf certificate (PEM).
+        #[arg(long)]
+        out: PathBuf,
+        /// Use the 365-day leaf profile.
+        #[arg(long)]
+        tpm: bool,
+        /// Overrides the role taken from the request.
         #[arg(long)]
         role: Option<CertRole>,
     },
@@ -153,32 +189,96 @@ impl MemberArgs {
             } => {
                 let mut document = read_package(&package)?;
                 let leaf_der: CertificateDer<'static> = read_one(&leaf, "CERTIFICATE")?.into();
-                let info = inspect_certificate(&leaf_der)?;
-                let san = info
-                    .san_uris
-                    .first()
-                    .ok_or("certificate has no Qorynth SAN URI")?;
-                let (node_id, san_role, _) = parse_san_uri(san)?;
-                let log_id = document.snapshot.log_id + 1;
-                let entry = AuthorizationEntry {
-                    node_id,
-                    role: role.unwrap_or(san_role),
-                    status: MemberStatus::Active,
-                    fingerprint: CertFingerprint::from_der(&leaf_der),
-                    not_after_epoch_secs: info.not_after_epoch_secs,
-                    added_at: now()?,
-                    log_id,
-                };
-                let fingerprint = entry.fingerprint;
-                document
-                    .snapshot
-                    .entries
-                    .retain(|existing| existing.fingerprint != fingerprint);
-                document.snapshot.entries.push(entry);
-                document.snapshot.log_id = log_id;
-                document.snapshot.issued_at_epoch_secs = now()?;
+                let node_id = register_leaf(&mut document, &leaf_der, role)?;
                 write_package(&package, &document)?;
-                println!("{node_id} active log_id={log_id}");
+                println!("{node_id} active log_id={}", document.snapshot.log_id);
+                Ok(())
+            }
+            MemberCommand::Request {
+                cluster,
+                role,
+                key,
+                key_out,
+                out,
+            } => {
+                let key_pair = match (key, key_out) {
+                    (Some(path), _) => {
+                        let der = read_one(&path, "PRIVATE KEY")?;
+                        let key_der = rustls_pki_types::PrivatePkcs8KeyDer::from(der);
+                        KeyPair::from_der_and_sign_algo(&key_der.into(), &PKCS_ECDSA_P256_SHA256)
+                            .map_err(|_| "invalid P-256 private key")?
+                    }
+                    (None, Some(path)) => {
+                        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+                        let pem =
+                            pem::encode(&pem::Pem::new("PRIVATE KEY", key_pair.serialize_der()));
+                        write_new_file(&path, pem.as_bytes(), 0o600)?;
+                        key_pair
+                    }
+                    (None, None) => return Err("specify --key or --key-out".into()),
+                };
+                let signer = RingSigner::from_pkcs8(&key_pair.serialize_der())
+                    .map_err(|error| format!("invalid P-256 private key: {error}"))?;
+                let body = JoinRequestBody {
+                    cluster: cluster.clone(),
+                    role,
+                    spki: key_pair.public_key_der(),
+                    nonce: rand::random(),
+                    requested_at_epoch_secs: now()?,
+                };
+                let request = sign_join_request(&body, &signer)
+                    .map_err(|error| format!("cannot sign join request: {error}"))?;
+                let bytes = request
+                    .encode()
+                    .map_err(|error| format!("cannot encode join request: {error}"))?;
+                let pem = pem::encode(&pem::Pem::new("JOIN REQUEST", bytes));
+                write_new_file(&out, pem.as_bytes(), 0o644)?;
+                println!("{} {}", NodeId::from_spki(signer.spki_der()), out.display());
+                Ok(())
+            }
+            MemberCommand::Approve {
+                package,
+                request,
+                intermediate_dir,
+                out,
+                tpm,
+                role,
+            } => {
+                let mut document = read_package(&package)?;
+                let bytes = read_one(&request, "JOIN REQUEST")?;
+                let signed = SignedJoinRequest::decode(&bytes)
+                    .map_err(|error| format!("invalid join request: {error}"))?;
+                let body = verify_join_request(&signed)
+                    .map_err(|error| format!("join request signature is invalid: {error}"))?;
+                if body.cluster != document.cluster {
+                    return Err(format!(
+                        "request targets cluster {} but the package is {}",
+                        body.cluster, document.cluster
+                    )
+                    .into());
+                }
+                let (cert, key) = load_intermediate(&intermediate_dir)?;
+                let ca = IntermediateCa::from_certificate(cert, key)?;
+                let validity = if tpm {
+                    LeafValidity::Tpm
+                } else {
+                    LeafValidity::Software
+                };
+                let role = role.unwrap_or(body.role);
+                let profile = LeafProfile::new(role, body.cluster.clone(), validity);
+                let leaf = ca
+                    .issue_leaf(
+                        LeafSubject::Spki(&body.spki),
+                        &profile,
+                        rustls_pki_types::UnixTime::now(),
+                    )
+                    .map_err(|error| format!("cannot issue leaf: {error}"))?;
+                let pem = pem::encode(&pem::Pem::new("CERTIFICATE", leaf.as_ref()));
+                write_new_file(&out, pem.as_bytes(), 0o644)?;
+                let leaf_der: CertificateDer<'static> = leaf;
+                let node_id = register_leaf(&mut document, &leaf_der, Some(role))?;
+                write_package(&package, &document)?;
+                println!("{node_id} active log_id={}", document.snapshot.log_id);
                 Ok(())
             }
             MemberCommand::Revoke {
@@ -244,6 +344,69 @@ fn now() -> Result<u64> {
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "system clock is before the Unix epoch")?
         .as_secs())
+}
+
+/// Record a leaf certificate in the package snapshot, replacing any entry for the same
+/// fingerprint. Returns the admitted node ID.
+fn register_leaf(
+    document: &mut ClusterPackage,
+    leaf_der: &CertificateDer<'static>,
+    role: Option<CertRole>,
+) -> Result<NodeId> {
+    let info = inspect_certificate(leaf_der)?;
+    let san = info
+        .san_uris
+        .first()
+        .ok_or("certificate has no Qorynth SAN URI")?;
+    let (node_id, san_role, cluster) = parse_san_uri(san)?;
+    if cluster != document.cluster {
+        return Err(format!(
+            "leaf targets cluster {cluster} but the package is {}",
+            document.cluster
+        )
+        .into());
+    }
+    let log_id = document.snapshot.log_id + 1;
+    let entry = AuthorizationEntry {
+        node_id,
+        role: role.unwrap_or(san_role),
+        status: MemberStatus::Active,
+        fingerprint: CertFingerprint::from_der(leaf_der),
+        not_after_epoch_secs: info.not_after_epoch_secs,
+        added_at: now()?,
+        log_id,
+    };
+    let fingerprint = entry.fingerprint;
+    document
+        .snapshot
+        .entries
+        .retain(|existing| existing.fingerprint != fingerprint);
+    document.snapshot.entries.push(entry);
+    document.snapshot.log_id = log_id;
+    document.snapshot.issued_at_epoch_secs = now()?;
+    Ok(node_id)
+}
+
+fn load_intermediate(dir: &Path) -> Result<(CertificateDer<'static>, KeyPair)> {
+    let cert = read_ca_dir(dir, "cert", "CERTIFICATE")?.into();
+    let der = rustls_pki_types::PrivatePkcs8KeyDer::from(read_ca_dir(dir, "key", "PRIVATE KEY")?);
+    let key = KeyPair::from_der_and_sign_algo(&der.into(), &PKCS_ECDSA_P256_SHA256)
+        .map_err(|_| "invalid P-256 intermediate private key")?;
+    Ok((cert, key))
+}
+
+fn write_new_file(path: &Path, data: &[u8], mode: u32) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(path)
+        .map_err(|err| format!("writing {}: {err}", path.display()))?;
+    use std::io::Write;
+    file.write_all(data)
+        .map_err(|err| format!("writing {}: {err}", path.display()))?;
+    Ok(())
 }
 
 fn parse_fingerprint(text: &str) -> Result<CertFingerprint> {

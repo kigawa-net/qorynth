@@ -11,6 +11,7 @@ clap.workspace = true
 pem.workspace = true
 qorynth-pki.workspace = true
 qorynth-proto.workspace = true
+rand.workspace = true
 rcgen.workspace = true
 rustls-pki-types.workspace = true
 
