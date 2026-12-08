@@ -7,7 +7,7 @@ use qorynth_proto::{
     NodeId,
     auth::{AuthError, CertRole, ClusterPackage},
 };
-use qorynth_transport::{PeerEndpointConfig, TransportError};
+use qorynth_transport::{Alpn, PeerAuthorizer, PeerEndpointConfig, TransportError};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use thiserror::Error;
 
@@ -57,17 +57,19 @@ impl ClusterFile {
         })
     }
 
-    /// Load a package and require a valid root signature over the immutable genesis.
+    /// Load a package and require valid root signatures over genesis and snapshot.
     pub fn load_verified(path: impl AsRef<Path>) -> Result<Self, ClusterError> {
         let file = Self::load(path)?;
         file.verify_genesis()?;
+        file.verify_snapshot_signature()?;
         Ok(file)
     }
 
-    /// Decode a package and require a valid root signature over the immutable genesis.
+    /// Decode a package and require valid root signatures over genesis and snapshot.
     pub fn from_bytes_verified(bytes: &[u8]) -> Result<Self, ClusterError> {
         let file = Self::from_bytes(bytes)?;
         file.verify_genesis()?;
+        file.verify_snapshot_signature()?;
         Ok(file)
     }
 
@@ -75,6 +77,14 @@ impl ClusterFile {
     pub fn verify_genesis(&self) -> Result<(), ClusterError> {
         self.package
             .verify_genesis()
+            .map(|_| ())
+            .map_err(ClusterError::Package)
+    }
+
+    /// Verify the snapshot signature; report if missing or stale.
+    pub fn verify_snapshot_signature(&self) -> Result<(), ClusterError> {
+        self.package
+            .verify_snapshot_signature()
             .map(|_| ())
             .map_err(ClusterError::Package)
     }
@@ -116,8 +126,25 @@ impl ClusterFile {
         private_key: PrivateKeyDer<'static>,
         handshake_timeout: Duration,
     ) -> Result<PeerEndpointConfig, ClusterError> {
+        let authorizer = self.authorizer()?;
+        self.endpoint_config_with(leaf, private_key, handshake_timeout, Alpn::P2p, authorizer)
+    }
+
+    /// Build an endpoint config for `alpn` that shares one authorizer with other endpoints.
+    ///
+    /// The caller owns the authorizer (for example to republish snapshots into it), while
+    /// the endpoint only borrows authorization decisions from it.
+    pub fn endpoint_config_with(
+        &self,
+        leaf: CertificateDer<'static>,
+        private_key: PrivateKeyDer<'static>,
+        handshake_timeout: Duration,
+        alpn: Alpn,
+        authorizer: Arc<SnapshotAuthorizer>,
+    ) -> Result<PeerEndpointConfig, ClusterError> {
         let mut chain = vec![leaf];
         chain.push(self.intermediate(CertRole::Node)?);
+        let authorizer: Arc<dyn PeerAuthorizer> = authorizer;
         let config = PeerEndpointConfig::new(
             CertificateDer::from(self.package.root_der.clone()),
             chain,
@@ -125,7 +152,8 @@ impl ClusterFile {
             Vec::<NodeId>::new(),
             handshake_timeout,
         )?
-        .with_authorizer(self.authorizer()?);
+        .with_alpns([alpn])?
+        .with_authorizer(authorizer);
         Ok(config)
     }
 }

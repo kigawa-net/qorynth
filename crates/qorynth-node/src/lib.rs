@@ -6,13 +6,14 @@ pub mod cluster;
 pub mod connector;
 pub mod discovery;
 pub mod membership;
+pub mod package_sync;
 pub mod puncher;
 pub mod signal_client;
 pub mod state_store;
 
 use std::net::SocketAddr;
 
-use qorynth_transport::AuthenticatedConnection;
+pub use qorynth_transport::AuthenticatedConnection;
 
 pub use qorynth_transport::{
     ALPN_PROTOCOL, DUPLICATE_CONNECTION_CODE, PeerEndpoint, PeerEndpointConfig, PeerId,

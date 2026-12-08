@@ -4,6 +4,8 @@ edition.workspace = true
 
 [dependencies]
 bytes.workspace = true
+pem.workspace = true
+clap.workspace = true
 qorynth-consensus.workspace = true
 qorynth-pki.workspace = true
 qorynth-proto.workspace = true
@@ -15,8 +17,9 @@ rustls.workspace = true
 serde.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true

@@ -15,6 +15,11 @@ qorynth ca intermediate create --root-dir root --role node --out-dir node-ca
 qorynth cluster init --cluster <id> \
   --root-dir root --intermediate node=node-ca \
   --out cluster.pkg
+# または創設者の登録まで一括で行う
+qorynth cluster bootstrap --cluster <id> \
+  --root-dir root --intermediate node=node-ca \
+  --spki founder.spki --leaf-out founder-leaf.pem \
+  --out cluster.pkg
 qorynth cluster inspect --package cluster.pkg   # genesis: valid を確認
 ```
 
@@ -79,7 +84,29 @@ qorynth member revoke --package cluster.pkg --node-id <hex>
 - Raft 設定の既定: heartbeat 200ms、election timeout 1〜2s。
   スナップショット閾値は `start_quic_with_config` で調整する。
 
-## 6. 検証の対応表
+## 6. 常駐ノード
+
+```sh
+# 1 台目（創設者）: peers ファイルに全合意アドレスを列挙して起動
+printf '%s=%s\n' "<node-id>" "127.0.0.1:17172" > peers
+qorynth-node run --cluster-file cluster.pkg \
+  --leaf founder-leaf.pem --key founder-key.der \
+  --data-addr 127.0.0.1:17171 --raft-addr 127.0.0.1:17172 \
+  --db node.redb --peer-file peers --bootstrap
+```
+
+- `run` はデータ面（`qorynth-p2p/1`）と Raft 面（`qorynth-raft/1`）の両方を開き、
+  redb 永続化と認可同期（Raft→データ面）を開始する。`--bootstrap` は初回のみ。
+- 2 台目以降は同じ `cluster.pkg` と `peers` ファイルで `--bootstrap` なしに起動する。
+  候補の承認は `member approve` でパッケージを更新し、各ノードに配布するだけ:
+  リーダーの PackageSync が差分を検知して learner 追加→追従待ち→voter 昇格と
+  認可エントリのコミットを自動で行う。失効も同様に Raft へコミットされ、
+  既存接続の切断と再接続拒否が自動で反映される。
+- peers ファイル形式: 1 行 `hex-node-id=raft-addr`。空行と `#` コメント可。
+- 注意: 現状 voter の Raft 離脱は自動化していない。失効メンバーのデータ面は
+  即時遮断されるが、voter 集合からの除去は手動運用とする。
+
+## 7. 検証の対応表
 
 | 手順 | テスト |
 | --- | --- |
@@ -92,6 +119,8 @@ qorynth member revoke --package cluster.pkg --node-id <hex>
 | 自動反映ループ | `qorynth-node/tests/authorization_sync.rs` |
 | Signal の失効反映 | `qorynth-signal/tests/revocation.rs` |
 | 3 voter + 候補の全行程 E2E | `qorynth-node/tests/cluster_e2e.rs` |
+| 常駐 2 ノードのファイル駆動 E2E | `qorynth-node/tests/daemon.rs` |
+| PackageSync の昇格・失効コミット | `qorynth-node/tests/package_sync.rs` |
 | learner→voter 自動昇格 | `qorynth-consensus/tests/cluster.rs` |
 | package 変更時の genesis 強制 | `qorynth-cli/tests/cluster.rs` |
 | TPM 鍵の発行→認可（要 swtpm） | `qorynth-tpm/tests/tpm_issuance.rs`（`#[ignore]`、`TCTI` が必要） |

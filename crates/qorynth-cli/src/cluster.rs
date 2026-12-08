@@ -49,6 +49,30 @@ enum ClusterCommand {
         #[arg(long)]
         package: PathBuf,
     },
+    /// Create a package and register the founder in one step.
+    Bootstrap {
+        #[arg(long)]
+        cluster: ClusterId,
+        #[arg(long)]
+        root_dir: PathBuf,
+        /// Repeatable ROLE=DIR pairs, for example node=node-ca.
+        #[arg(long = "intermediate", value_name = "ROLE=DIR", required = true)]
+        intermediates: Vec<String>,
+        /// DER or PEM SubjectPublicKeyInfo of the founder's key.
+        #[arg(long)]
+        spki: PathBuf,
+        /// Where to write the issued founder leaf certificate (PEM).
+        #[arg(long)]
+        leaf_out: PathBuf,
+        /// Overrides the role taken from the founder leaf's SAN.
+        #[arg(long)]
+        role: Option<CertRole>,
+        /// Use the 365-day leaf profile.
+        #[arg(long)]
+        tpm: bool,
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 #[derive(Args)]
@@ -161,6 +185,57 @@ impl ClusterArgs {
                 println!("{}", out.display());
                 Ok(())
             }
+            ClusterCommand::Bootstrap {
+                cluster,
+                root_dir,
+                intermediates,
+                spki,
+                leaf_out,
+                role,
+                tpm,
+                out,
+            } => {
+                let root_der = read_ca_dir(&root_dir, "cert", "CERTIFICATE")?;
+                let mut refs = Vec::new();
+                let mut node_ca: Option<PathBuf> = None;
+                for spec in intermediates {
+                    let (role_name, dir) = spec
+                        .split_once('=')
+                        .ok_or_else(|| format!("expected ROLE=DIR, got {spec}"))?;
+                    let parsed: CertRole = role_name.parse()?;
+                    if parsed == CertRole::Node {
+                        node_ca = Some(PathBuf::from(dir));
+                    }
+                    let der = read_ca_dir(Path::new(dir), "cert", "CERTIFICATE")?;
+                    refs.push(IntermediateRef { role: parsed, der });
+                }
+                let intermediate_dir = node_ca.ok_or("bootstrap needs a node intermediate")?;
+                let snapshot = AuthorizationSnapshot {
+                    cluster: cluster.clone(),
+                    log_id: 0,
+                    entries: Vec::new(),
+                    issued_at_epoch_secs: now()?,
+                };
+                let mut package = ClusterPackage::new(cluster.clone(), root_der, refs, snapshot)?;
+                let signer = load_root_signer(&root_dir)?;
+                package.sign_genesis(&signer)?;
+                let spki_der = read_one(&spki, "PUBLIC KEY")?;
+                let leaf = issue_leaf(
+                    &intermediate_dir,
+                    role.unwrap_or(CertRole::Node),
+                    &cluster,
+                    &spki_der,
+                    tpm,
+                )?;
+                let pem = pem::encode(&pem::Pem::new("CERTIFICATE", leaf.as_ref()));
+                write_new_file(&leaf_out, pem.as_bytes(), 0o644)?;
+                let leaf_der: CertificateDer<'static> = leaf;
+                let node_id = register_leaf(&mut package, &leaf_der, role)?;
+                package.sign_snapshot(&signer)?;
+                write_package(&out, &package)?;
+                println!("{node_id} active log_id={}", package.snapshot.log_id);
+                Ok(())
+            }
             ClusterCommand::Inspect { package } => {
                 let package = read_package(&package)?;
                 println!("cluster: {}", package.cluster);
@@ -270,22 +345,14 @@ impl MemberArgs {
                     )
                     .into());
                 }
-                let (cert, key) = load_intermediate(&intermediate_dir)?;
-                let ca = IntermediateCa::from_certificate(cert, key)?;
-                let validity = if tpm {
-                    LeafValidity::Tpm
-                } else {
-                    LeafValidity::Software
-                };
+                let leaf = issue_leaf(
+                    &intermediate_dir,
+                    role.unwrap_or(body.role),
+                    &body.cluster,
+                    &body.spki,
+                    tpm,
+                )?;
                 let role = role.unwrap_or(body.role);
-                let profile = LeafProfile::new(role, body.cluster.clone(), validity);
-                let leaf = ca
-                    .issue_leaf(
-                        LeafSubject::Spki(&body.spki),
-                        &profile,
-                        rustls_pki_types::UnixTime::now(),
-                    )
-                    .map_err(|error| format!("cannot issue leaf: {error}"))?;
                 let pem = pem::encode(&pem::Pem::new("CERTIFICATE", leaf.as_ref()));
                 write_new_file(&out, pem.as_bytes(), 0o644)?;
                 let leaf_der: CertificateDer<'static> = leaf;
@@ -408,6 +475,30 @@ fn register_leaf(
 fn load_root_signer(dir: &Path) -> Result<RingSigner> {
     let key = read_ca_dir(dir, "key", "PRIVATE KEY")?;
     RingSigner::from_pkcs8(&key).map_err(|error| format!("invalid P-256 root key: {error}").into())
+}
+
+/// Issue a leaf certificate for a raw SPKI with the role CA in `dir`.
+fn issue_leaf(
+    intermediate_dir: &Path,
+    role: CertRole,
+    cluster: &ClusterId,
+    spki_der: &[u8],
+    tpm: bool,
+) -> Result<CertificateDer<'static>> {
+    let (cert, key) = load_intermediate(intermediate_dir)?;
+    let ca = IntermediateCa::from_certificate(cert, key)?;
+    let validity = if tpm {
+        LeafValidity::Tpm
+    } else {
+        LeafValidity::Software
+    };
+    let profile = LeafProfile::new(role, cluster.clone(), validity);
+    ca.issue_leaf(
+        LeafSubject::Spki(spki_der),
+        &profile,
+        rustls_pki_types::UnixTime::now(),
+    )
+    .map_err(|error| format!("cannot issue leaf: {error}").into())
 }
 
 fn load_intermediate(dir: &Path) -> Result<(CertificateDer<'static>, KeyPair)> {

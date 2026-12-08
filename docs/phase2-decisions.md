@@ -216,3 +216,24 @@ qorynth ca verify --chain node-leaf/cert.pem node-ca/cert.pem --root root/cert.p
   `read_package_verified` は genesis とスナップショット署名の両方を要求する。
 - 検証: proto 単体テスト（往復・未署名検出・スナップショット改ざん検出・非 root 鍵の拒否）、
   CLI テスト（genesis 剥離パッケージの変更拒否、無署名編集の変更拒否）。
+
+## 常駐ノードとファイル駆動運用（P2-8 残件の解消）
+
+- `qorynth-node run` 常駐バイナリを追加。`ClusterFile::load_verified` でパッケージを
+  検証し、データ面（P2p + SnapshotAuthorizer）と Raft 面（Raft ALPN + redb 永続化）を
+  開く。`--bootstrap` で初回のみ `initialize_single` する。
+- データ面の accept ループをデーモン側で回す。accept しないとサーバの認証確認が
+  返らずダイヤルがハングする（E2E デバッグで判明）。受理した接続は保持し、
+  失効時は `publish_snapshot` 経由で閉じる。
+- `PackageSync`（`qorynth-node/src/package_sync.rs`）: パッケージと peers ファイルを
+  ポーリングし、署名検証済みの差分を適用する。raft 信頼の再公開、peer アドレス更新、
+  リーダー上での `ensure_voter` 昇格、失効の Raft コミットまで自動化。自己失効は
+  スキップし、パッケージの巻き戻しは警告して無視する。
+- `QuicNetwork` のハンドルを `MembershipNode` に保持し、`set_raft_peer` /
+  `remove_raft_peer` で実行時更新できるようにした。
+- `qorynth cluster bootstrap`: init + 創設者発行 + 登録を一括で行う。
+- 検証: `daemon.rs`（2 プロセス E2E。創設→承認→昇格→データ面開通）、
+  `package_sync.rs`（昇格・失効コミット・収束の単体）。
+- 運用上の注意: テストの子プロセスは Drop で必ず kill する。失敗パスで `?` すると
+  リークし、固定ポートや Raft メッセージを奪い合って次回実行が不安定になる。
+  ポートはテストごとに動的確保する。

@@ -45,6 +45,7 @@ pub struct MembershipNode {
     raft: Raft<TypeConfig>,
     snapshots: Arc<dyn SnapshotSource>,
     server: Option<RaftRpcServer>,
+    quic: Option<QuicNetwork>,
 }
 
 impl MembershipNode {
@@ -93,6 +94,7 @@ impl MembershipNode {
             raft,
             snapshots,
             server: None,
+            quic: None,
         })
     }
 
@@ -126,13 +128,36 @@ impl MembershipNode {
     {
         let network = QuicNetwork::new(endpoint.clone(), peers);
         let connections = network.shared_connections();
-        let mut node = Self::start_raft(id, store, network, config).await?;
+        let mut node = Self::start_raft(id, store, network.clone(), config).await?;
         node.server = Some(RaftRpcServer::start(
             endpoint.clone(),
             node.raft.clone(),
             connections,
         ));
+        node.quic = Some(network);
         Ok(node)
+    }
+
+    /// Register or replace a peer's consensus address for outgoing Raft RPCs.
+    ///
+    /// Returns `false` when this node does not use QUIC transport (in-process network).
+    pub fn set_raft_peer(&self, id: NodeId, addr: SocketAddr) -> bool {
+        if let Some(network) = &self.quic {
+            network.set_peer(id, addr);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Forget a peer's consensus address. Returns `false` without QUIC transport.
+    pub fn remove_raft_peer(&self, id: NodeId) -> bool {
+        if let Some(network) = &self.quic {
+            network.remove_peer(id);
+            true
+        } else {
+            false
+        }
     }
 
     /// Start an in-memory member with the given initial snapshot.

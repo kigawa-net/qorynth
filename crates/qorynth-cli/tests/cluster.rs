@@ -424,3 +424,59 @@ fn mutations_require_a_signed_genesis() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("snapshot"), "{stderr}");
 }
+
+#[test]
+fn cluster_bootstrap_registers_the_founder_in_one_step() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let cwd = tmp.path();
+
+    success(&["ca", "init", "--out-dir", "root"], cwd);
+    success(
+        &[
+            "ca",
+            "intermediate",
+            "create",
+            "--root-dir",
+            "root",
+            "--role",
+            "node",
+            "--out-dir",
+            "node-ca",
+        ],
+        cwd,
+    );
+    write_spki(&cwd.join("founder.spki"));
+
+    let bootstrapped = success(
+        &[
+            "cluster",
+            "bootstrap",
+            "--cluster",
+            "demo-cluster",
+            "--root-dir",
+            "root",
+            "--intermediate",
+            "node=node-ca",
+            "--spki",
+            "founder.spki",
+            "--leaf-out",
+            "founder-leaf.pem",
+            "--out",
+            "cluster.pkg",
+        ],
+        cwd,
+    );
+    assert!(bootstrapped.contains("active log_id=1"), "{bootstrapped}");
+    let node_id = bootstrapped
+        .split_whitespace()
+        .next()
+        .expect("node id")
+        .to_owned();
+
+    let list = success(&["member", "list", "--package", "cluster.pkg"], cwd);
+    assert!(list.contains(&node_id) && list.contains("active"), "{list}");
+
+    let inspect = success(&["cluster", "inspect", "--package", "cluster.pkg"], cwd);
+    assert!(inspect.contains("genesis: valid"), "{inspect}");
+    assert!(inspect.contains("members: 1"), "{inspect}");
+}
