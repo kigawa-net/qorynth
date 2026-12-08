@@ -278,3 +278,111 @@ fn join_request_approve_flow_admits_a_candidate() {
     );
     assert!(!output.status.success(), "tampered request must fail");
 }
+
+#[test]
+fn mutations_require_a_signed_genesis() {
+    use qorynth_proto::auth::ClusterPackage;
+
+    let tmp = tempfile::tempdir().expect("tmp");
+    let cwd = tmp.path();
+
+    success(&["ca", "init", "--out-dir", "root"], cwd);
+    success(
+        &[
+            "ca",
+            "intermediate",
+            "create",
+            "--root-dir",
+            "root",
+            "--role",
+            "node",
+            "--out-dir",
+            "node-ca",
+        ],
+        cwd,
+    );
+    success(
+        &[
+            "cluster",
+            "init",
+            "--cluster",
+            "demo-cluster",
+            "--root-dir",
+            "root",
+            "--intermediate",
+            "node=node-ca",
+            "--out",
+            "cluster.pkg",
+        ],
+        cwd,
+    );
+    write_spki(&cwd.join("member.spki"));
+    success(
+        &[
+            "ca",
+            "issue",
+            "--intermediate-dir",
+            "node-ca",
+            "--role",
+            "node",
+            "--cluster",
+            "demo-cluster",
+            "--spki",
+            "member.spki",
+            "--out-dir",
+            "member-leaf",
+        ],
+        cwd,
+    );
+
+    // Strip the genesis signature from a copy of the package.
+    let bytes = fs::read(cwd.join("cluster.pkg")).expect("read package");
+    let mut package = ClusterPackage::decode(&bytes).expect("decode package");
+    package.genesis = None;
+    fs::write(cwd.join("unsigned.pkg"), package.encode().expect("encode")).expect("write");
+
+    // Read-only commands still work, but every mutation is refused.
+    let list = success(&["member", "list", "--package", "unsigned.pkg"], cwd);
+    assert!(list.is_empty(), "unsigned package starts empty: {list}");
+
+    for args in [
+        vec![
+            "member",
+            "add",
+            "--package",
+            "unsigned.pkg",
+            "--leaf",
+            "member-leaf/cert.pem",
+        ],
+        vec![
+            "member",
+            "revoke",
+            "--package",
+            "unsigned.pkg",
+            "--node-id",
+            &"00".repeat(32),
+        ],
+    ] {
+        let output = run(&args, cwd);
+        assert!(
+            !output.status.success(),
+            "{args:?} must fail without genesis"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("genesis"), "{args:?}: {stderr}");
+    }
+
+    // The signed original still accepts the mutation.
+    let added = success(
+        &[
+            "member",
+            "add",
+            "--package",
+            "cluster.pkg",
+            "--leaf",
+            "member-leaf/cert.pem",
+        ],
+        cwd,
+    );
+    assert!(added.contains("active log_id=1"), "{added}");
+}

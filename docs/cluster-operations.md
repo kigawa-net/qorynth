@@ -22,8 +22,10 @@ qorynth cluster inspect --package cluster.pkg   # genesis: valid を確認
   管理者が帯域外で配布する。秘密鍵は含まない。
 - `genesis: valid (root ...)` が出ること。不正・改ざんは `invalid genesis` で失敗する。
 - 創設メンバーは Raft の `initialize_single` で 1 台を voter にし、
-  `add_learner` → `change_membership` で 3 voter に拡大する
-  （`MembershipNode::{initialize_single, add_learner, change_membership}`）。
+  `ensure_voter(id, timeout)` で 3 voter に拡大する。
+  `ensure_voter` はリーダー上で呼ぶ。learner 追加 → リーダー最終ログへの
+  追従待ち → voter 昇格を一括で行い、遷移中の `InProgress` は自動リトライする。
+  リーダーを失うと `NotLeader` で即失敗する。
 
 ## 2. メンバー追加（参加承認）
 
@@ -38,7 +40,8 @@ qorynth member list --package cluster.pkg
 ```
 
 - Raft 運用では承認を `MembershipNode::add_member` でコミットし、
-  全 voter が `wait_applied` で適用してから候補を learner→voter に昇格する。
+  全 voter が `wait_applied` で適用する。Raft 参加自体は `ensure_voter` で行う
+  （先に voter 化してから認可エントリをコミットすると、候補が確実に追従する）。
 - ノード側は `AuthorizationSync` がコミット済みスナップショットを自動で
   `SnapshotAuthorizer` に反映する。手動 publish は不要。
 
@@ -89,4 +92,6 @@ qorynth member revoke --package cluster.pkg --node-id <hex>
 | 自動反映ループ | `qorynth-node/tests/authorization_sync.rs` |
 | Signal の失効反映 | `qorynth-signal/tests/revocation.rs` |
 | 3 voter + 候補の全行程 E2E | `qorynth-node/tests/cluster_e2e.rs` |
+| learner→voter 自動昇格 | `qorynth-consensus/tests/cluster.rs` |
+| package 変更時の genesis 強制 | `qorynth-cli/tests/cluster.rs` |
 | TPM 鍵の発行→認可（要 swtpm） | `qorynth-tpm/tests/tpm_issuance.rs`（`#[ignore]`、`TCTI` が必要） |

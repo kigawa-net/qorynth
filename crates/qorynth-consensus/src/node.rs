@@ -33,6 +33,10 @@ pub enum ConsensusError {
     Initialize(#[from] RaftError<NodeId, InitializeError<NodeId, BasicNode>>),
     #[error("raft write failed: {0}")]
     Write(#[from] RaftError<NodeId, ClientWriteError<NodeId, BasicNode>>),
+    #[error("membership operation timed out: {0}")]
+    Timeout(String),
+    #[error("not the cluster leader (leader is {0:?})")]
+    NotLeader(Option<NodeId>),
 }
 
 /// A running Raft member backed by a registry store.
@@ -186,6 +190,130 @@ impl MembershipNode {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.raft.change_membership(voters, false).await?;
         Ok(())
+    }
+
+    /// Current voter IDs from the latest known membership config.
+    pub fn voter_ids(&self) -> Vec<NodeId> {
+        self.metrics()
+            .membership_config
+            .membership()
+            .voter_ids()
+            .collect()
+    }
+
+    /// Whether `id` is a known member (voter or learner) of the cluster.
+    pub fn is_member(&self, id: NodeId) -> bool {
+        self.metrics()
+            .membership_config
+            .membership()
+            .get_node(&id)
+            .is_some()
+    }
+
+    /// Ensure `id` becomes a voter of the cluster.
+    ///
+    /// Must be called on the leader. Adds `id` as a learner when it is not a member
+    /// yet, waits until its replication catches up with the leader's last log, then
+    /// promotes it with a membership change. Returns `true` when the voter set changed.
+    ///
+    /// Fails fast with [`ConsensusError::NotLeader`] when this node loses leadership.
+    /// Transition conflicts (`InProgress`) are retried until `timeout`.
+    pub async fn ensure_voter(
+        &self,
+        id: NodeId,
+        timeout: Duration,
+    ) -> Result<bool, ConsensusError> {
+        use openraft::error::{ChangeMembershipError, ClientWriteError, RaftError};
+
+        const POLL: Duration = Duration::from_millis(25);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let expired = || tokio::time::Instant::now() >= deadline;
+
+        let check_leader = |metrics: &RaftMetrics<NodeId, BasicNode>| {
+            if metrics.current_leader == Some(self.id) {
+                Ok(())
+            } else {
+                Err(ConsensusError::NotLeader(metrics.current_leader))
+            }
+        };
+        let is_in_progress = |error: &RaftError<NodeId, ClientWriteError<NodeId, BasicNode>>| {
+            matches!(
+                error,
+                RaftError::APIError(ClientWriteError::ChangeMembershipError(
+                    ChangeMembershipError::InProgress(_)
+                ))
+            )
+        };
+
+        if self.voter_ids().contains(&id) {
+            return Ok(false);
+        }
+
+        if !self.is_member(id) {
+            loop {
+                check_leader(&self.metrics())?;
+                match self.raft.add_learner(id, BasicNode::default(), true).await {
+                    Ok(_) => break,
+                    Err(error) if is_in_progress(&error) => {
+                        if expired() {
+                            return Err(ConsensusError::Timeout(format!(
+                                "add learner {id} did not finish"
+                            )));
+                        }
+                        tokio::time::sleep(POLL).await;
+                    }
+                    Err(error) => return Err(ConsensusError::Write(error)),
+                }
+            }
+        }
+
+        // Wait until the learner replicates the leader's last log entry.
+        loop {
+            let metrics = self.metrics();
+            check_leader(&metrics)?;
+            let caught_up = match (
+                metrics.last_log_index,
+                metrics
+                    .replication
+                    .as_ref()
+                    .and_then(|replication| replication.get(&id).copied())
+                    .flatten(),
+            ) {
+                // No log entries exist yet, or the learner already matched the last one.
+                (None, _) => true,
+                (Some(last), Some(matched)) => matched.index >= last,
+                _ => false,
+            };
+            if caught_up {
+                break;
+            }
+            if expired() {
+                return Err(ConsensusError::Timeout(format!(
+                    "learner {id} did not catch up"
+                )));
+            }
+            tokio::time::sleep(POLL).await;
+        }
+
+        let mut voters = self.voter_ids();
+        if !voters.contains(&id) {
+            voters.push(id);
+        }
+        loop {
+            check_leader(&self.metrics())?;
+            match self.raft.change_membership(voters.clone(), false).await {
+                Ok(_) => return Ok(true),
+                Err(error) if is_in_progress(&error) => {
+                    if expired() {
+                        return Err(ConsensusError::Timeout(format!(
+                            "promoting {id} to voter did not finish"
+                        )));
+                    }
+                    tokio::time::sleep(POLL).await;
+                }
+                Err(error) => return Err(ConsensusError::Write(error)),
+            }
+        }
     }
 
     pub async fn add_member(

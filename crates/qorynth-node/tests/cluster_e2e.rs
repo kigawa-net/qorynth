@@ -50,30 +50,21 @@ fn member_entry(spki: &[u8], leaf: &CertificateDer<'_>) -> AuthorizationEntry {
     }
 }
 
-async fn add_learner(node: &MembershipNode, id: NodeId) {
-    for _ in 0..400 {
-        match node.add_learner(id).await {
-            Ok(()) => return,
-            Err(error) if format!("{error:?}").contains("InProgress") => {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-            Err(error) => panic!("add learner failed: {error}"),
-        }
-    }
-    panic!("add learner did not finish");
+/// The current leader's Raft handle.
+fn leader(nodes: &[Arc<MembershipNode>]) -> &Arc<MembershipNode> {
+    nodes
+        .iter()
+        .find(|node| node.current_leader() == Some(node.id()))
+        .expect("leader")
 }
 
-async fn promote_voters(node: &MembershipNode, voters: Vec<NodeId>) {
-    for _ in 0..600 {
-        match node.change_membership(voters.clone()).await {
-            Ok(()) => return,
-            Err(error) if format!("{error:?}").contains("InProgress") => {
-                tokio::time::sleep(Duration::from_millis(30)).await;
-            }
-            Err(error) => panic!("membership change failed: {error}"),
-        }
-    }
-    panic!("membership change did not finish");
+/// Promote `id` to voter through the current leader, waiting for catch-up.
+async fn ensure_voter(nodes: &[Arc<MembershipNode>], id: NodeId) -> TestResult {
+    let changed = leader(nodes)
+        .ensure_voter(id, Duration::from_secs(30))
+        .await?;
+    assert!(changed, "promotion of {id} must change the voter set");
+    Ok(())
 }
 
 async fn commit_add(nodes: &[Arc<MembershipNode>], entry: AuthorizationEntry) -> TestResult<u64> {
@@ -256,9 +247,8 @@ async fn three_voters_approve_promote_and_revoke_a_candidate() -> TestResult {
     // Bootstrap three voters.
     nodes[0].raft.initialize_single().await?;
     wait_leader(&rafts[..3]).await?;
-    add_learner(&nodes[0].raft, ids[1]).await;
-    add_learner(&nodes[0].raft, ids[2]).await;
-    promote_voters(&nodes[0].raft, ids[..3].to_vec()).await;
+    ensure_voter(&rafts[..3], ids[1]).await?;
+    ensure_voter(&rafts[..3], ids[2]).await?;
     wait_leader(&rafts[..3]).await?;
 
     // Commit the three founders; the sync tasks publish them to the data plane.
@@ -275,13 +265,9 @@ async fn three_voters_approve_promote_and_revoke_a_candidate() -> TestResult {
             .is_err()
     );
 
-    // Approve the candidate: learner, commit, promote to voter.
-    let leader = rafts[..3]
-        .iter()
-        .find(|node| node.current_leader() == Some(node.id()))
-        .expect("leader")
-        .clone();
-    add_learner(&leader, ids[3]).await;
+    // Approve the candidate: promote it to voter first so it replicates the
+    // registry, then commit its authorization entry.
+    ensure_voter(&rafts, ids[3]).await?;
     let approved = commit_add(&rafts, member_entry(&spkis[3], &leaves[3])).await?;
     for node in &nodes {
         assert!(
@@ -290,7 +276,6 @@ async fn three_voters_approve_promote_and_revoke_a_candidate() -> TestResult {
                 .await
         );
     }
-    promote_voters(&leader, ids.clone()).await;
     wait_leader(&rafts).await?;
     connect(&datas, 3, 0).await?;
     connect(&datas, 2, 3).await?;

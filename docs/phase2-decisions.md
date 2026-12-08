@@ -187,3 +187,18 @@ qorynth ca verify --chain node-leaf/cert.pem node-ca/cert.pem --root root/cert.p
   登録処理は `register_leaf` に共通化し、葉の cluster とパッケージの一致も検査する。
 - 検証: `qorynth-cli/tests/cluster.rs` に request→approve→list の正常系、
   別クラスタ要求と改ざん要求の拒否、既存鍵の再利用を追加。
+
+## P2-4（第四段階）/ P2-6（第四段階）: learner 自動昇格と genesis 強制
+
+- `MembershipNode::ensure_voter(id, timeout)` を追加（`ConsensusError::Timeout` /
+  `NotLeader` も追加）。リーダー上で呼ぶ前提で、未参加なら learner 追加、
+  `metrics.replication` でリーダー最終ログへの追従を待ってから voter 昇格する。
+  遷移中の `InProgress` は型で判別して期限までリトライし、リーダー喪失は即失敗する。
+  `voter_ids()` / `is_member()` も公開した。
+- CLI の `member add` / `approve` / `revoke` は署名済み genesis を必須化
+  （`read_package_verified`）。未署名・改ざんパッケージへの変更は拒否し、
+  `list` / `inspect` の参照系は従来どおり読める。
+- `cluster_e2e` の手動 learner/promote ヘルパを `ensure_voter` に置換して
+  ドッグフーディング（候補は先に voter 化してから認可エントリをコミットする順序に整理）。
+- 検証: consensus `cluster.rs` に昇格・冪等・非リーダー即失敗のテスト、
+  CLI に genesis なし変更の拒否テストを追加。

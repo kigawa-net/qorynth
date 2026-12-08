@@ -180,3 +180,71 @@ async fn followers_apply_committed_writes() {
         "follower must not run ahead of the leader"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ensure_voter_adds_learner_waits_and_promotes() {
+    use qorynth_consensus::ConsensusError;
+
+    let network = RegistryNetwork::default();
+    let mut nodes = Vec::new();
+    for byte in [1u8, 2, 3] {
+        nodes.push(
+            MembershipNode::start_memory(id(byte), snapshot(), &network)
+                .await
+                .expect("start"),
+        );
+    }
+    nodes[0].initialize_single().await.expect("initialize");
+    let leader = wait_for_leader(&nodes).await;
+    assert_eq!(leader, 0);
+
+    assert!(
+        nodes[0]
+            .ensure_voter(id(2), Duration::from_secs(30))
+            .await
+            .expect("ensure voter 2"),
+        "first promotion must change the voter set"
+    );
+    assert!(
+        !nodes[0]
+            .ensure_voter(id(2), Duration::from_secs(30))
+            .await
+            .expect("ensure voter 2 again"),
+        "promoting a voter must be a no-op"
+    );
+    assert!(
+        nodes[0]
+            .ensure_voter(id(3), Duration::from_secs(30))
+            .await
+            .expect("ensure voter 3")
+    );
+
+    // All three voters commit and apply a write.
+    let response = nodes[leader].add_member(entry(10)).await.expect("write");
+    for node in &nodes {
+        assert!(
+            node.wait_applied(response.log_id, Duration::from_secs(30))
+                .await,
+            "node {} did not apply log {}",
+            node.id(),
+            response.log_id
+        );
+    }
+
+    // A node outside the cluster is never the leader, so promotion fails fast.
+    let outsider = MembershipNode::start_memory(id(9), snapshot(), &network)
+        .await
+        .expect("start outsider");
+    let error = outsider
+        .ensure_voter(id(10), Duration::from_secs(5))
+        .await
+        .expect_err("outsider cannot promote");
+    assert!(
+        matches!(error, ConsensusError::NotLeader(_)),
+        "unexpected error: {error:?}"
+    );
+
+    for node in nodes.iter().chain([&outsider]) {
+        node.shutdown().await;
+    }
+}

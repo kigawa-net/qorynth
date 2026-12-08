@@ -187,7 +187,7 @@ impl MemberArgs {
                 leaf,
                 role,
             } => {
-                let mut document = read_package(&package)?;
+                let mut document = read_package_verified(&package)?;
                 let leaf_der: CertificateDer<'static> = read_one(&leaf, "CERTIFICATE")?.into();
                 let node_id = register_leaf(&mut document, &leaf_der, role)?;
                 write_package(&package, &document)?;
@@ -244,7 +244,7 @@ impl MemberArgs {
                 tpm,
                 role,
             } => {
-                let mut document = read_package(&package)?;
+                let mut document = read_package_verified(&package)?;
                 let bytes = read_one(&request, "JOIN REQUEST")?;
                 let signed = SignedJoinRequest::decode(&bytes)
                     .map_err(|error| format!("invalid join request: {error}"))?;
@@ -286,7 +286,7 @@ impl MemberArgs {
                 node_id,
                 fingerprint,
             } => {
-                let mut document = read_package(&package)?;
+                let mut document = read_package_verified(&package)?;
                 let node_id = node_id.map(|id| parse_node_id(&id)).transpose()?;
                 let fingerprint = fingerprint
                     .map(|text| parse_fingerprint(&text))
@@ -424,6 +424,18 @@ fn parse_fingerprint(text: &str) -> Result<CertFingerprint> {
 fn read_package(path: &Path) -> Result<ClusterPackage> {
     let bytes = fs::read(path).map_err(|err| format!("reading {}: {err}", path.display()))?;
     Ok(ClusterPackage::decode(&bytes)?)
+}
+
+/// Read a package and require a valid root signature over its genesis.
+///
+/// Mutations (add/approve/revoke) must operate on a package the cluster root signed, so a
+/// stripped or tampered genesis is rejected here instead of being distributed further.
+fn read_package_verified(path: &Path) -> Result<ClusterPackage> {
+    let package = read_package(path)?;
+    package
+        .verify_genesis()
+        .map_err(|error| format!("package genesis is not signed by the root: {error}"))?;
+    Ok(package)
 }
 
 fn write_package(path: &Path, package: &ClusterPackage) -> Result<()> {
