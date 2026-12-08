@@ -16,6 +16,7 @@ use crate::{
 pub const JOIN_REQUEST_DOMAIN: &[u8] = b"qorynth/join-request/v1";
 pub const ISSUE_APPROVAL_DOMAIN: &[u8] = b"qorynth/issue-approval/v1";
 pub const REGISTER_APPROVAL_DOMAIN: &[u8] = b"qorynth/register-approval/v1";
+pub const SNAPSHOT_DOMAIN: &[u8] = b"qorynth/snapshot/v1";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -203,7 +204,7 @@ impl AuthorizationSnapshot {
 }
 
 /// Current version of the on-disk cluster package format.
-pub const CLUSTER_PACKAGE_VERSION: u32 = 2;
+pub const CLUSTER_PACKAGE_VERSION: u32 = 3;
 
 const GENESIS_DOMAIN: &[u8] = b"qorynth/cluster-genesis/v1";
 
@@ -238,6 +239,20 @@ pub struct SignedGenesis {
     pub signature: Vec<u8>,
 }
 
+/// A root-signed commitment to the current [`AuthorizationSnapshot`].
+///
+/// The snapshot changes on every membership mutation, so unlike the genesis signature this
+/// one is re-issued by the root key holder on each change. It authenticates the out-of-band
+/// package file; runtime agreement is still protected by Raft consensus.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SignedSnapshot {
+    /// The exact postcard bytes of `AuthorizationSnapshot`.
+    pub body: Vec<u8>,
+    /// The root CA's DER SubjectPublicKeyInfo.
+    pub spki: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
 /// Portable cluster trust and authorization document.
 ///
 /// The package is public data: the root and intermediate certificates, the current
@@ -251,6 +266,8 @@ pub struct ClusterPackage {
     pub snapshot: AuthorizationSnapshot,
     /// Optional root signature over the immutable genesis fields.
     pub genesis: Option<SignedGenesis>,
+    /// Optional root signature over the current snapshot. Re-issued on every mutation.
+    pub snapshot_signature: Option<SignedSnapshot>,
 }
 
 impl ClusterPackage {
@@ -278,6 +295,7 @@ impl ClusterPackage {
             intermediates,
             snapshot,
             genesis: None,
+            snapshot_signature: None,
         })
     }
 
@@ -329,6 +347,50 @@ impl ClusterPackage {
         let expected = self.genesis_body()?;
         if body != expected || NodeId::from_spki(&signed.spki) != expected.root {
             return Err(AuthError::InvalidGenesis);
+        }
+        Ok(body)
+    }
+
+    /// Sign the current snapshot with the root CA key. Call after every mutation so the
+    /// distributed package file stays authenticated.
+    pub fn sign_snapshot(&mut self, signer: &dyn RecordSigner) -> Result<(), AuthError> {
+        let root = self.genesis_body()?.root;
+        if NodeId::from_spki(signer.spki_der()) != root {
+            return Err(AuthError::InvalidSnapshotSignature);
+        }
+        let bytes = postcard::to_allocvec(&self.snapshot).map_err(|_| AuthError::InvalidPackage)?;
+        let message = [SNAPSHOT_DOMAIN, b"\0", bytes.as_slice()].concat();
+        let signature = signer
+            .sign(&message)
+            .map_err(|error| AuthError::Signing(error.to_string()))?;
+        self.snapshot_signature = Some(SignedSnapshot {
+            body: bytes,
+            spki: signer.spki_der().to_vec(),
+            signature,
+        });
+        Ok(())
+    }
+
+    /// Verify the snapshot signature and that it covers the current snapshot.
+    pub fn verify_snapshot_signature(&self) -> Result<AuthorizationSnapshot, AuthError> {
+        let signed = self
+            .snapshot_signature
+            .as_ref()
+            .ok_or(AuthError::MissingSnapshotSignature)?;
+        let point = signed
+            .spki
+            .strip_prefix(P256_SPKI_PREFIX)
+            .filter(|point| point.len() == 65)
+            .ok_or(AuthError::InvalidSnapshotSignature)?;
+        let message = [SNAPSHOT_DOMAIN, b"\0", signed.body.as_slice()].concat();
+        UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, point)
+            .verify(&message, &signed.signature)
+            .map_err(|_| AuthError::InvalidSnapshotSignature)?;
+        let body: AuthorizationSnapshot =
+            postcard::from_bytes(&signed.body).map_err(|_| AuthError::InvalidSnapshotSignature)?;
+        let root = self.genesis_body()?.root;
+        if body != self.snapshot || NodeId::from_spki(&signed.spki) != root {
+            return Err(AuthError::InvalidSnapshotSignature);
         }
         Ok(body)
     }
@@ -473,6 +535,10 @@ pub enum AuthError {
     MissingGenesis,
     #[error("cluster genesis signature is invalid")]
     InvalidGenesis,
+    #[error("cluster package has no snapshot signature")]
+    MissingSnapshotSignature,
+    #[error("cluster snapshot signature is invalid")]
+    InvalidSnapshotSignature,
     #[error("cannot sign cluster genesis: {0}")]
     Signing(String),
 }
@@ -629,6 +695,51 @@ mod tests {
             genesis.signature[0] ^= 0xff;
         }
         assert_eq!(broken.verify_genesis(), Err(AuthError::InvalidGenesis));
+    }
+
+    #[test]
+    fn snapshot_signature_round_trips_and_detects_tampering() {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256};
+
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("key");
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let certificate = params.self_signed(&key).expect("root certificate");
+        let signer = crate::RingSigner::from_pkcs8(&key.serialize_der()).expect("signer");
+
+        let cluster = ClusterId::new("snapshot-cluster").unwrap();
+        let snapshot = AuthorizationSnapshot {
+            cluster: cluster.clone(),
+            log_id: 0,
+            entries: Vec::new(),
+            issued_at_epoch_secs: 0,
+        };
+        let mut package =
+            ClusterPackage::new(cluster, certificate.der().to_vec(), Vec::new(), snapshot)
+                .expect("package");
+        assert_eq!(
+            package.verify_snapshot_signature(),
+            Err(AuthError::MissingSnapshotSignature)
+        );
+
+        package.sign_snapshot(&signer).expect("sign");
+        package.verify_snapshot_signature().expect("verify");
+
+        // Mutating the snapshot without re-signing is detected.
+        let mut unstamped = package.clone();
+        unstamped.snapshot.log_id = 99;
+        assert_eq!(
+            unstamped.verify_snapshot_signature(),
+            Err(AuthError::InvalidSnapshotSignature)
+        );
+
+        // A non-root key cannot sign.
+        let other = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("key");
+        let other_signer = crate::RingSigner::from_pkcs8(&other.serialize_der()).expect("signer");
+        assert_eq!(
+            package.sign_snapshot(&other_signer),
+            Err(AuthError::InvalidSnapshotSignature)
+        );
     }
 
     #[test]

@@ -68,6 +68,9 @@ enum MemberCommand {
         /// Overrides the role taken from the certificate SAN.
         #[arg(long)]
         role: Option<CertRole>,
+        /// Root CA directory holding the signing key. The mutated snapshot is re-signed.
+        #[arg(long)]
+        root_dir: PathBuf,
     },
     /// Create a signed join request with a new or existing key.
     Request {
@@ -93,6 +96,9 @@ enum MemberCommand {
         request: PathBuf,
         #[arg(long)]
         intermediate_dir: PathBuf,
+        /// Root CA directory holding the signing key. The mutated snapshot is re-signed.
+        #[arg(long)]
+        root_dir: PathBuf,
         /// Where to write the issued leaf certificate (PEM).
         #[arg(long)]
         out: PathBuf,
@@ -107,6 +113,9 @@ enum MemberCommand {
     Revoke {
         #[arg(long)]
         package: PathBuf,
+        /// Root CA directory holding the signing key. The mutated snapshot is re-signed.
+        #[arg(long)]
+        root_dir: PathBuf,
         #[arg(long, conflicts_with = "fingerprint")]
         node_id: Option<String>,
         #[arg(long)]
@@ -145,9 +154,9 @@ impl ClusterArgs {
                     issued_at_epoch_secs: now()?,
                 };
                 let mut package = ClusterPackage::new(cluster, root_der, refs, snapshot)?;
-                let key = read_ca_dir(&root_dir, "key", "PRIVATE KEY")?;
-                let signer = RingSigner::from_pkcs8(&key)?;
+                let signer = load_root_signer(&root_dir)?;
                 package.sign_genesis(&signer)?;
+                package.sign_snapshot(&signer)?;
                 write_package(&out, &package)?;
                 println!("{}", out.display());
                 Ok(())
@@ -186,10 +195,13 @@ impl MemberArgs {
                 package,
                 leaf,
                 role,
+                root_dir,
             } => {
                 let mut document = read_package_verified(&package)?;
                 let leaf_der: CertificateDer<'static> = read_one(&leaf, "CERTIFICATE")?.into();
                 let node_id = register_leaf(&mut document, &leaf_der, role)?;
+                let signer = load_root_signer(&root_dir)?;
+                document.sign_snapshot(&signer)?;
                 write_package(&package, &document)?;
                 println!("{node_id} active log_id={}", document.snapshot.log_id);
                 Ok(())
@@ -240,6 +252,7 @@ impl MemberArgs {
                 package,
                 request,
                 intermediate_dir,
+                root_dir,
                 out,
                 tpm,
                 role,
@@ -277,12 +290,15 @@ impl MemberArgs {
                 write_new_file(&out, pem.as_bytes(), 0o644)?;
                 let leaf_der: CertificateDer<'static> = leaf;
                 let node_id = register_leaf(&mut document, &leaf_der, Some(role))?;
+                let signer = load_root_signer(&root_dir)?;
+                document.sign_snapshot(&signer)?;
                 write_package(&package, &document)?;
                 println!("{node_id} active log_id={}", document.snapshot.log_id);
                 Ok(())
             }
             MemberCommand::Revoke {
                 package,
+                root_dir,
                 node_id,
                 fingerprint,
             } => {
@@ -313,6 +329,8 @@ impl MemberArgs {
                 }
                 document.snapshot.log_id = log_id;
                 document.snapshot.issued_at_epoch_secs = now()?;
+                let signer = load_root_signer(&root_dir)?;
+                document.sign_snapshot(&signer)?;
                 write_package(&package, &document)?;
                 println!("revoked {updated} entries at log_id={log_id}");
                 Ok(())
@@ -387,6 +405,11 @@ fn register_leaf(
     Ok(node_id)
 }
 
+fn load_root_signer(dir: &Path) -> Result<RingSigner> {
+    let key = read_ca_dir(dir, "key", "PRIVATE KEY")?;
+    RingSigner::from_pkcs8(&key).map_err(|error| format!("invalid P-256 root key: {error}").into())
+}
+
 fn load_intermediate(dir: &Path) -> Result<(CertificateDer<'static>, KeyPair)> {
     let cert = read_ca_dir(dir, "cert", "CERTIFICATE")?.into();
     let der = rustls_pki_types::PrivatePkcs8KeyDer::from(read_ca_dir(dir, "key", "PRIVATE KEY")?);
@@ -435,6 +458,9 @@ fn read_package_verified(path: &Path) -> Result<ClusterPackage> {
     package
         .verify_genesis()
         .map_err(|error| format!("package genesis is not signed by the root: {error}"))?;
+    package
+        .verify_snapshot_signature()
+        .map_err(|error| format!("package snapshot is not signed by the root: {error}"))?;
     Ok(package)
 }
 

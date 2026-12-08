@@ -11,7 +11,7 @@ Raft メンバーシップレジストリ。秘密鍵は運用者の手元から
 qorynth ca init --out-dir root
 qorynth ca intermediate create --root-dir root --role node --out-dir node-ca
 
-# 公開クラスタパッケージの作成（root/key.der から genesis に署名する）
+# 公開クラスタパッケージの作成（root/key.der から genesis と空スナップショットに署名する）
 qorynth cluster init --cluster <id> \
   --root-dir root --intermediate node=node-ca \
   --out cluster.pkg

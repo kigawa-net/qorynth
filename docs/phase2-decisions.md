@@ -202,3 +202,17 @@ qorynth ca verify --chain node-leaf/cert.pem node-ca/cert.pem --root root/cert.p
   ドッグフーディング（候補は先に voter 化してから認可エントリをコミットする順序に整理）。
 - 検証: consensus `cluster.rs` に昇格・冪等・非リーダー即失敗のテスト、
   CLI に genesis なし変更の拒否テストを追加。
+
+## P2-6（第五段階）: スナップショット自体の管理者署名
+
+- `SignedSnapshot`（`qorynth/snapshot/v1` ドメイン）を追加。genesis と同じく root 鍵で
+  署名するが、スナップショットは変更のたびに再発行する。配布ファイルの認証用であり、
+  実行時の合意は Raft が保護する。
+- `ClusterPackage` は version 3 に上げ、`snapshot_signature: Option<SignedSnapshot>` を追加。
+  `sign_snapshot`（root 鍵チェック付き）と `verify_snapshot_signature`（spki==root、
+  署名検証、body==現スナップショットの一致確認）を実装。
+- CLI: `cluster init` は空スナップショットにも署名する。`member add` / `approve` /
+  `revoke` は `--root-dir` を必須化し、変更後に root 鍵で再署名する。
+  `read_package_verified` は genesis とスナップショット署名の両方を要求する。
+- 検証: proto 単体テスト（往復・未署名検出・スナップショット改ざん検出・非 root 鍵の拒否）、
+  CLI テスト（genesis 剥離パッケージの変更拒否、無署名編集の変更拒否）。

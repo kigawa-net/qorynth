@@ -93,6 +93,8 @@ fn cluster_package_tracks_members_and_revocations() {
             "add",
             "--package",
             "cluster.pkg",
+            "--root-dir",
+            "root",
             "--leaf",
             "member-leaf/cert.pem",
         ],
@@ -110,6 +112,8 @@ fn cluster_package_tracks_members_and_revocations() {
             "revoke",
             "--package",
             "cluster.pkg",
+            "--root-dir",
+            "root",
             "--node-id",
             &node_id,
         ],
@@ -213,6 +217,8 @@ fn join_request_approve_flow_admits_a_candidate() {
             "candidate.joinreq",
             "--intermediate-dir",
             "node-ca",
+            "--root-dir",
+            "root",
             "--out",
             "candidate-leaf.pem",
         ],
@@ -250,6 +256,8 @@ fn join_request_approve_flow_admits_a_candidate() {
             "other.joinreq",
             "--intermediate-dir",
             "node-ca",
+            "--root-dir",
+            "root",
             "--out",
             "other-leaf.pem",
         ],
@@ -271,6 +279,8 @@ fn join_request_approve_flow_admits_a_candidate() {
             "candidate.joinreq",
             "--intermediate-dir",
             "node-ca",
+            "--root-dir",
+            "root",
             "--out",
             "tampered-leaf.pem",
         ],
@@ -351,6 +361,8 @@ fn mutations_require_a_signed_genesis() {
             "add",
             "--package",
             "unsigned.pkg",
+            "--root-dir",
+            "root",
             "--leaf",
             "member-leaf/cert.pem",
         ],
@@ -359,6 +371,8 @@ fn mutations_require_a_signed_genesis() {
             "revoke",
             "--package",
             "unsigned.pkg",
+            "--root-dir",
+            "root",
             "--node-id",
             &"00".repeat(32),
         ],
@@ -379,10 +393,34 @@ fn mutations_require_a_signed_genesis() {
             "add",
             "--package",
             "cluster.pkg",
+            "--root-dir",
+            "root",
             "--leaf",
             "member-leaf/cert.pem",
         ],
         cwd,
     );
     assert!(added.contains("active log_id=1"), "{added}");
+
+    // Editing the snapshot without re-signing is refused even with a valid genesis.
+    let bytes = fs::read(cwd.join("cluster.pkg")).expect("read package");
+    let mut edited = ClusterPackage::decode(&bytes).expect("decode package");
+    edited.snapshot.issued_at_epoch_secs += 1;
+    fs::write(cwd.join("edited.pkg"), edited.encode().expect("encode")).expect("write");
+    let output = run(
+        &[
+            "member",
+            "revoke",
+            "--package",
+            "edited.pkg",
+            "--root-dir",
+            "root",
+            "--node-id",
+            &"00".repeat(32),
+        ],
+        cwd,
+    );
+    assert!(!output.status.success(), "unsigned edit must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("snapshot"), "{stderr}");
 }
