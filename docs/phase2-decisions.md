@@ -237,3 +237,16 @@ qorynth ca verify --chain node-leaf/cert.pem node-ca/cert.pem --root root/cert.p
 - 運用上の注意: テストの子プロセスは Drop で必ず kill する。失敗パスで `?` すると
   リークし、固定ポートや Raft メッセージを奪い合って次回実行が不安定になる。
   ポートはテストごとに動的確保する。
+
+## voter 離脱の自動化（P2-8 補完）
+
+- `MembershipNode::ensure_removed(id, timeout)` を追加（`ensure_voter` の対称）。
+  リーダー上で呼び、voter 集合から外す。`InProgress` は期限までリトライし、
+  リーダー喪失は `NotLeader` で即失敗する。最後の 1 voter は `LastVoter` で拒否する
+  （空集合は openraft がそもそも受け付けない）。
+- `PackageSync` が失効エントリを Raft へコミットするだけでなく、Active エントリの
+  残っていない失効メンバーを voter からも外す。葉ローテーション中
+  （旧 Revoked + 新 Active）は voter を維持する。自己離脱は対象外で警告のみ:
+  ローカルノードは自分自身を stepdown させない（手動 decommission）。
+- 検証: consensus `cluster.rs` に離脱・冪等・最終 voter 拒否のテスト、
+  `package_sync.rs` の E2E に離脱の収束を追加。

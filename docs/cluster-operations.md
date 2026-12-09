@@ -103,8 +103,9 @@ qorynth-node run --cluster-file cluster.pkg \
   認可エントリのコミットを自動で行う。失効も同様に Raft へコミットされ、
   既存接続の切断と再接続拒否が自動で反映される。
 - peers ファイル形式: 1 行 `hex-node-id=raft-addr`。空行と `#` コメント可。
-- 注意: 現状 voter の Raft 離脱は自動化していない。失効メンバーのデータ面は
-  即時遮断されるが、voter 集合からの除去は手動運用とする。
+- 完全に失効したメンバー（Active エントリが残っていない）は voter 集合からも
+  自動で外れる。ローカルノード自身の離脱だけは手動で行う:
+  デーモンを止め、パッケージ配布対象から外す。
 
 ## 7. 検証の対応表
 
@@ -120,7 +121,8 @@ qorynth-node run --cluster-file cluster.pkg \
 | Signal の失効反映 | `qorynth-signal/tests/revocation.rs` |
 | 3 voter + 候補の全行程 E2E | `qorynth-node/tests/cluster_e2e.rs` |
 | 常駐 2 ノードのファイル駆動 E2E | `qorynth-node/tests/daemon.rs` |
-| PackageSync の昇格・失効コミット | `qorynth-node/tests/package_sync.rs` |
+| PackageSync の昇格・失効・離脱 | `qorynth-node/tests/package_sync.rs` |
+| learner→voter / voter 離脱 | `qorynth-consensus/tests/cluster.rs` |
 | learner→voter 自動昇格 | `qorynth-consensus/tests/cluster.rs` |
 | package 変更時の genesis 強制 | `qorynth-cli/tests/cluster.rs` |
 | TPM 鍵の発行→認可（要 swtpm） | `qorynth-tpm/tests/tpm_issuance.rs`（`#[ignore]`、`TCTI` が必要） |

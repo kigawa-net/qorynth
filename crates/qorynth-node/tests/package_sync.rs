@@ -135,6 +135,16 @@ async fn wait_status(node: &MembershipNode, id: NodeId, status: MemberStatus) ->
     Err(format!("{id} never reached status {status:?}").into())
 }
 
+async fn wait_not_voter(node: &MembershipNode, id: NodeId) -> TestResult {
+    for _ in 0..600 {
+        if !node.voter_ids().contains(&id) {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Err(format!("{id} is still a voter").into())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn package_sync_promotes_approved_members_and_commits_revocations() -> TestResult {
     let fixture = Fixture::new()?;
@@ -195,10 +205,12 @@ async fn package_sync_promotes_approved_members_and_commits_revocations() -> Tes
     })?;
     let report = sync.sync_once().await?;
     assert_eq!(report.revoked, vec![id(2)]);
+    assert_eq!(report.removed, vec![id(2)]);
     wait_status(&leader, id(2), MemberStatus::Revoked).await?;
+    wait_not_voter(&leader, id(2)).await?;
     // A second pass converges: nothing left to do.
     let report = sync.sync_once().await?;
-    assert!(report.promoted.is_empty() && report.revoked.is_empty());
+    assert!(report.promoted.is_empty() && report.revoked.is_empty() && report.removed.is_empty());
 
     for node in &nodes {
         node.shutdown().await;

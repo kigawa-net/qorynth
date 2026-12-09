@@ -248,3 +248,84 @@ async fn ensure_voter_adds_learner_waits_and_promotes() {
         node.shutdown().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ensure_removed_drops_voters_and_refuses_the_last_one() {
+    use qorynth_consensus::ConsensusError;
+
+    let network = RegistryNetwork::default();
+    let mut nodes = Vec::new();
+    for byte in [1u8, 2, 3] {
+        nodes.push(
+            MembershipNode::start_memory(id(byte), snapshot(), &network)
+                .await
+                .expect("start"),
+        );
+    }
+    nodes[0].initialize_single().await.expect("initialize");
+    let leader = wait_for_leader(&nodes).await;
+    assert_eq!(leader, 0);
+
+    assert!(
+        nodes[0]
+            .ensure_voter(id(2), Duration::from_secs(30))
+            .await
+            .expect("promote 2")
+    );
+    assert!(
+        nodes[0]
+            .ensure_voter(id(3), Duration::from_secs(30))
+            .await
+            .expect("promote 3")
+    );
+
+    // Removing a non-member is a no-op.
+    assert!(
+        !nodes[0]
+            .ensure_removed(id(9), Duration::from_secs(30))
+            .await
+            .expect("remove non-member")
+    );
+
+    // Drop one voter; the remaining majority still commits.
+    assert!(
+        nodes[0]
+            .ensure_removed(id(3), Duration::from_secs(30))
+            .await
+            .expect("remove voter 3")
+    );
+    for _ in 0..600 {
+        if !nodes[0].voter_ids().contains(&id(3)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(!nodes[0].voter_ids().contains(&id(3)));
+    let response = nodes[0].add_member(entry(10)).await.expect("write");
+    assert!(response.applied);
+
+    // The only voter cannot be removed.
+    let solo_network = RegistryNetwork::default();
+    let solo = MembershipNode::start_memory(id(7), snapshot(), &solo_network)
+        .await
+        .expect("start solo");
+    solo.initialize_single().await.expect("initialize solo");
+    for _ in 0..600 {
+        if solo.current_leader() == Some(solo.id()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let error = solo
+        .ensure_removed(id(7), Duration::from_secs(5))
+        .await
+        .expect_err("cannot remove the last voter");
+    assert!(
+        matches!(error, ConsensusError::LastVoter),
+        "unexpected error: {error:?}"
+    );
+
+    for node in nodes.iter().chain([&solo]) {
+        node.shutdown().await;
+    }
+}

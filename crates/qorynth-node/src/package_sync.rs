@@ -6,9 +6,9 @@
 //! leader — newly approved members are promoted and revocations are committed to Raft.
 //!
 //! The data plane keeps following the Raft-committed state through [`AuthorizationSync`];
-//! this task only moves operator intent (files) into Raft. Removing a voter from Raft
-//! membership is deliberately left out: revocation cuts data-plane access immediately,
-//! while voter removal stays a manual step.
+//! this task only moves operator intent (files) into Raft. Fully decommissioned members
+//! (revoked with no active entry left) are also dropped from the voter set, except the
+//! local node itself, which is left to manual decommissioning.
 
 use std::{
     collections::HashMap,
@@ -65,6 +65,8 @@ pub struct SyncReport {
     pub promoted: Vec<NodeId>,
     /// Members whose revocation was committed by this pass.
     pub revoked: Vec<NodeId>,
+    /// Members removed from the Raft voter set by this pass.
+    pub removed: Vec<NodeId>,
 }
 
 /// Applies operator intent from the package and peer files to a running node.
@@ -165,6 +167,32 @@ impl PackageSync {
             }
         }
 
+        // Drop fully decommissioned members from the voter set. Nodes that still have an
+        // Active entry (for example a rotated-in leaf) keep their vote. Self-removal is
+        // left to manual decommissioning: the local node never steps itself down.
+        let voters = self.node.voter_ids();
+        for entry in &snapshot.entries {
+            if entry.status != MemberStatus::Revoked
+                || entry.node_id == self.node.id()
+                || !voters.contains(&entry.node_id)
+            {
+                continue;
+            }
+            let has_active_entry = snapshot
+                .active_entries()
+                .any(|active| active.node_id == entry.node_id);
+            if has_active_entry {
+                continue;
+            }
+            if self
+                .node
+                .ensure_removed(entry.node_id, self.promote_timeout)
+                .await?
+            {
+                report.removed.push(entry.node_id);
+            }
+        }
+
         let committed = self.node.snapshot();
         for entry in snapshot.active_entries() {
             let current = committed.get(&entry.node_id);
@@ -187,7 +215,10 @@ impl PackageSync {
             loop {
                 match task.sync_once().await {
                     Ok(report) => {
-                        if !report.promoted.is_empty() || !report.revoked.is_empty() {
+                        if !report.promoted.is_empty()
+                            || !report.revoked.is_empty()
+                            || !report.removed.is_empty()
+                        {
                             tracing::info!(?report, "package sync applied membership changes");
                         }
                     }

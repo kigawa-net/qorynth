@@ -160,7 +160,10 @@ async fn run(command: Command) -> Result<()> {
     // a whole polling interval to resume promotions.
     match package_sync.sync_once().await {
         Ok(report) => {
-            if !report.promoted.is_empty() || !report.revoked.is_empty() {
+            if !report.promoted.is_empty()
+                || !report.revoked.is_empty()
+                || !report.removed.is_empty()
+            {
                 println!("initial package sync applied: {report:?}");
             }
         }

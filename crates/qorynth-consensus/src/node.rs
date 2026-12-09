@@ -37,6 +37,8 @@ pub enum ConsensusError {
     Timeout(String),
     #[error("not the cluster leader (leader is {0:?})")]
     NotLeader(Option<NodeId>),
+    #[error("cannot remove the last voter of the cluster")]
+    LastVoter,
 }
 
 /// A running Raft member backed by a registry store.
@@ -332,6 +334,66 @@ impl MembershipNode {
                     if expired() {
                         return Err(ConsensusError::Timeout(format!(
                             "promoting {id} to voter did not finish"
+                        )));
+                    }
+                    tokio::time::sleep(POLL).await;
+                }
+                Err(error) => return Err(ConsensusError::Write(error)),
+            }
+        }
+    }
+
+    /// Ensure `id` is no longer a voter of the cluster.
+    ///
+    /// Must be called on the leader. Returns `true` when the voter set changed.
+    /// Removing the local node steps the leader down once the change commits.
+    ///
+    /// Fails with [`ConsensusError::LastVoter`] when `id` is the only voter and with
+    /// [`ConsensusError::NotLeader`] when this node loses leadership. Transition
+    /// conflicts (`InProgress`) are retried until `timeout`.
+    pub async fn ensure_removed(
+        &self,
+        id: NodeId,
+        timeout: Duration,
+    ) -> Result<bool, ConsensusError> {
+        use openraft::error::{ChangeMembershipError, ClientWriteError, RaftError};
+
+        const POLL: Duration = Duration::from_millis(25);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let expired = || tokio::time::Instant::now() >= deadline;
+
+        let check_leader = |metrics: &RaftMetrics<NodeId, BasicNode>| {
+            if metrics.current_leader == Some(self.id) {
+                Ok(())
+            } else {
+                Err(ConsensusError::NotLeader(metrics.current_leader))
+            }
+        };
+        let is_in_progress = |error: &RaftError<NodeId, ClientWriteError<NodeId, BasicNode>>| {
+            matches!(
+                error,
+                RaftError::APIError(ClientWriteError::ChangeMembershipError(
+                    ChangeMembershipError::InProgress(_)
+                ))
+            )
+        };
+
+        let current = self.voter_ids();
+        if !current.contains(&id) {
+            return Ok(false);
+        }
+        if current.len() <= 1 {
+            return Err(ConsensusError::LastVoter);
+        }
+        let voters: Vec<NodeId> = current.into_iter().filter(|voter| *voter != id).collect();
+        loop {
+            check_leader(&self.metrics())?;
+            match self.raft.change_membership(voters.clone(), false).await {
+                Ok(_) => return Ok(true),
+                Err(error) if is_in_progress(&error) => {
+                    if expired() {
+                        return Err(ConsensusError::Timeout(format!(
+                            "removing {id} from voters did not finish"
                         )));
                     }
                     tokio::time::sleep(POLL).await;
