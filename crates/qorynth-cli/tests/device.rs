@@ -191,6 +191,24 @@ fn device_file_round_trip_with_suspension_and_verify() {
     );
     let stdout = success(&["device", "list", "--file", "devices"], cwd);
     assert!(stdout.contains("suspended=true"), "{stdout}");
+    // Attestation mode rejects garbage fail-closed.
+    fs::write(cwd.join("bad.attobj"), b"not an attestation object").expect("attobj");
+    let stderr = failure(
+        &[
+            "device",
+            "enroll",
+            "--file",
+            "devices",
+            "--attestation",
+            "bad.attobj",
+            "--client-data-hash",
+            &"00".repeat(32),
+            "--owner",
+            "mallory",
+        ],
+        cwd,
+    );
+    assert!(stderr.contains("attestation rejected"), "{stderr}");
     success(
         &[
             "device",

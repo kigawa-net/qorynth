@@ -82,6 +82,32 @@
 - 実装はフェーズ4の状態機械と合わせて行う（投入口＝Raft 提案の受付であり、
   適用関数の再検証と一体で設計する必要があるため）。
 
+## P3-4: attestation 検証（packed 自己署名形式）
+
+- `qorynth-approval/src/attestation.rs` に `verify_packed_self_attestation` を追加。
+  儀式が提出する `attestationObject`＋`SHA-256(clientDataJSON)` を検証し、
+  AAGUID・資格情報 ID・P-256 公開鍵・BE フラグを取り出す。
+- 対応形式は `packed` の自己 attestation のみ（x5c は 1 枚の自己署名証明書）。
+  他形式（`none`、`fido-u2f`、Apple 匿名、ECDAA 等）は `UnsupportedFormat` で拒否。
+- 検証内容: CBOR 構造（`fmt`/`authData`/`attStmt.alg==-7`/`sig`/`x5c`）、
+  authData 構文と AT フラグ、COSE_Key（EC2・ES256・P-256・32B の x/y）、
+  x5c[0] の SPKI が資格情報鍵と一致すること、x5c[0] の自己署名、
+  `authData ‖ clientDataHash` への ES256 署名（ring）。
+- CBOR は WebAuthn が出す確定長サブセットのみ読む自前実装
+  （uint/neg/bytes/text/array/map/bool/null。不確定長・巨大値は拒否）。
+  監査面を狭く保つため汎用 CBOR クレートは使わない。
+- BE フラグは検証結果として取り出し、登録ポリシー（既存の拒否則）に渡す。
+  証明書の自己署名も検証するが、安全性の根拠は attestation 署名と鍵一致にある
+  （x5c は鍵の運搬経路にすぎない）。
+- `device enroll` に `--attestation FILE --client-data-hash HEX` モードを追加。
+  手動の `--credential-id/--spki/--aaguid` とは排他。証明書の検証失敗は
+  fail-closed で登録しない。
+- 検証: `tests/attestation.rs` 2 件（合成セレモニー: ring 鍵＋rcgen 自己署名＋
+  手作り CBOR。成功→登録、形式違い・切詰め・別セレモニー・鍵不一致の拒否）、
+  CLI のゴミ attestation 拒否経路。
+- 残る制限: 実機の AAGUID 運用値・ベンダーメタデータ照合・他 attestation 形式は
+  未対応。実端末での E2E も未了（合成 assertion で代替中）。
+
 ## 残件（フェーズ4へ引き継ぎ）
 
 - Raft への組込み（適用関数の再検証）はフェーズ4の状態機械と合わせて設計する。

@@ -46,22 +46,32 @@ enum DeviceCommand {
     Enroll {
         #[arg(long)]
         file: PathBuf,
-        /// Raw credential ID (lowercase hex).
-        #[arg(long, value_name = "HEX")]
-        credential_id: String,
-        /// DER or PEM SubjectPublicKeyInfo of the credential (P-256).
+        /// Raw credential ID (lowercase hex). Manual mode: required unless --attestation is given.
+        #[arg(long, value_name = "HEX", required_unless_present = "attestation")]
+        credential_id: Option<String>,
+        /// DER or PEM SubjectPublicKeyInfo of the credential (P-256). Manual mode.
         #[arg(long)]
-        spki: PathBuf,
-        /// Authenticator AAGUID (32 lowercase hex digits).
+        spki: Option<PathBuf>,
+        /// Authenticator AAGUID (32 lowercase hex digits). Manual mode.
         #[arg(long, value_name = "HEX")]
-        aaguid: String,
+        aaguid: Option<String>,
         /// Owner label, for example the terminal holder's name.
         #[arg(long)]
         owner: String,
         /// Declare the credential backup-eligible. Enrollment then fails
         /// closed, demonstrating that syncable credentials are refused.
+        /// Manual mode only.
         #[arg(long, default_value_t = false)]
         backup_eligible: bool,
+        /// Raw attestationObject from the enrollment ceremony. When given,
+        /// the credential ID, key, AAGUID and backup-eligible flag are taken
+        /// from the verified packed self-attestation instead of manual flags.
+        #[arg(long, conflicts_with_all = ["credential_id", "spki", "aaguid", "backup_eligible"])]
+        attestation: Option<PathBuf>,
+        /// SHA-256 of the ceremony clientDataJSON (64 lowercase hex digits).
+        /// Required with --attestation.
+        #[arg(long, value_name = "HEX", requires = "attestation")]
+        client_data_hash: Option<String>,
     },
     /// Temporarily isolate a device. Takes effect for later votes and bumps
     /// the set version, voiding in-flight approvals.
@@ -133,21 +143,47 @@ impl DeviceArgs {
                 aaguid,
                 owner,
                 backup_eligible,
+                attestation,
+                client_data_hash,
             } => {
                 let mut stored = read_file(&file)?;
                 let mut registry =
                     DeviceRegistry::from_parts(stored.policy.clone(), stored.set.clone());
-                let spki_der = read_one(&spki, "PUBLIC KEY")?;
-                let id = registry.enroll(
-                    Enrollment {
-                        credential_id: parse_hex_bytes(&credential_id, "credential ID")?,
-                        spki_der,
-                        aaguid: parse_aaguid(&aaguid)?,
-                        backup_eligible,
-                        owner_label: owner,
-                    },
-                    now_secs()?,
-                )?;
+                let enrollment = match (attestation, credential_id, spki, aaguid) {
+                    (Some(object_path), None, None, None) => {
+                        let hash_hex = client_data_hash
+                            .ok_or("--client-data-hash is required with --attestation")?;
+                        let hash = parse_fixed_hex(&hash_hex, "client data hash", 32)?;
+                        let object = fs::read(&object_path)
+                            .map_err(|err| format!("reading {}: {err}", object_path.display()))?;
+                        let attested =
+                            qorynth_approval::verify_packed_self_attestation(&object, &hash)
+                                .map_err(|err| format!("attestation rejected: {err}"))?;
+                        Enrollment {
+                            credential_id: attested.credential_id,
+                            spki_der: attested.spki_der,
+                            aaguid: attested.aaguid,
+                            backup_eligible: attested.backup_eligible,
+                            owner_label: owner,
+                        }
+                    }
+                    (None, Some(credential_id), Some(spki), Some(aaguid)) => {
+                        let spki_der = read_one(&spki, "PUBLIC KEY")?;
+                        Enrollment {
+                            credential_id: parse_hex_bytes(&credential_id, "credential ID")?,
+                            spki_der,
+                            aaguid: parse_aaguid(&aaguid)?,
+                            backup_eligible,
+                            owner_label: owner,
+                        }
+                    }
+                    _ => {
+                        return Err(
+                            "give either --attestation with --client-data-hash or all of --credential-id, --spki and --aaguid".into(),
+                        );
+                    }
+                };
+                let id = registry.enroll(enrollment, now_secs()?)?;
                 stored.set = registry.set().clone();
                 write_file(&file, &stored)?;
                 println!("enrolled device: {id}");
@@ -238,6 +274,19 @@ fn parse_aaguid(hex: &str) -> Result<[u8; 16]> {
         *slot = u8::from_str_radix(pair, 16)?;
     }
     Ok(bytes)
+}
+
+fn parse_fixed_hex(hex: &str, what: &str, len: usize) -> Result<[u8; 32]> {
+    if len != 32 {
+        return Err("internal: only 32-byte hashes are supported".into());
+    }
+    let bytes = parse_hex_bytes(hex, what)?;
+    if bytes.len() != 32 {
+        return Err(format!("{what} must be 64 lowercase hex digits").into());
+    }
+    let mut fixed = [0; 32];
+    fixed.copy_from_slice(&bytes);
+    Ok(fixed)
 }
 
 fn parse_hex_bytes(hex: &str, what: &str) -> Result<Vec<u8>> {

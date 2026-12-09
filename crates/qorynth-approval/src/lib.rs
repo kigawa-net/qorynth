@@ -15,6 +15,9 @@
 
 pub mod store;
 
+mod attestation;
+
+pub use attestation::{AttestationError, AttestedCredential, verify_packed_self_attestation};
 pub use store::{ApprovalStore, ApprovalStoreError};
 
 use qorynth_proto::{
