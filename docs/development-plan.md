@@ -20,12 +20,12 @@
 **目標:** 信頼できるノードのみがクラスタに参加できる仕組み
 
 **タスク:**
-- [ ] mTLS証明書管理（自己署名CAの構築）
-- [ ] TPM 2.0によるノードIDの生成・保持
-- [ ] クラスタメンバーシップの追加/削除プロトコル
-- [ ] メンバーシップ情報のRaftによる同期
+- [x] mTLS証明書管理（自己署名CAの構築）— `qorynth-pki`（`RootCa`/`IntermediateCa`/`LeafProfile`/`verify_leaf_chain`、オフラインRoot＋ロール別中間CA、P-256のみ、SAN URI `qorynth://<cluster>/<role>/<node_id>`）、`qorynth-proto::auth`、`qorynth-cli`（`ca` コマンド）
+- [x] TPM 2.0によるノードIDの生成・保持 — `qorynth-tpm`（永続ハンドルへの provision/restore、ring 署名）。disposable swtpm で `#[ignore]` 2件の実実行を確認済み（2026-12-09）
+- [x] クラスタメンバーシップの追加/削除プロトコル — `ClusterPackage`（version 3、genesis＋スナップショットの root 署名）、CLI（`cluster init/inspect/bootstrap`、`member add/revoke/list/request/approve`）、`ensure_voter`/`ensure_removed`（InProgress リトライ、最終 voter 拒否）、`PackageSync`（ファイル駆動の昇格・失効・離脱）、常駐ノード `qorynth-node run`
+- [x] メンバーシップ情報のRaftによる同期 — `qorynth-consensus`（openraft 0.9＋redb 永続化、QUIC RPC `qorynth-raft/1`、スナップショット転送）、`AuthorizationSync`（Raft→データ面の自動反映）、`SignalServer::apply_snapshot`（失効時の既存接続切断 `0x300`）
 
-**検証:** 不正なノードがクラスタ参加できないことを確認
+**検証:** 不正なノードがクラスタ参加できないことを確認済み（`node/tests/pki_authorization.rs`: 未登録証明書・失効メンバー・他クラスタ葉の拒否、`node/tests/cluster_e2e.rs`: 3 voter＋候補の全行程、`node/tests/daemon.rs`: 常駐2ノードのファイル駆動E2E）
 
 ### フェーズ3: 3-of-5端末承認
 

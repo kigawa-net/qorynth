@@ -273,3 +273,21 @@ qorynth ca verify --chain node-leaf/cert.pem node-ca/cert.pem --root root/cert.p
   テストは永続ハンドルを退避しないため、再実行には state の作り直しが必要。
   2 つのテストバイナリは別ハンドル（+1 / +7）なので並列実行できるが、
   確実なら `--test` ごとに分けて実行する。
+
+## フェーズ2 closure（2026-12-09）
+
+- 終了条件の照合: mTLS証明書管理（P2-1/P2-2: `qorynth-pki`＋CLI `ca`）、
+  TPM ノードID（P2-3: provision/restore＋swtpm 実実行 2 件）、
+  追加/削除プロトコル（P2-6: package 署名＋request/approve、P2-8: 常駐デーモン＋
+  PackageSync、voter 離脱の自動化）、Raft 同期（P2-4: QUIC RPC＋redb 永続化＋
+  スナップショット転送、P2-7: AuthorizationSync＋Signal 反映＋SAN cluster 強制）。
+  いずれも実装・テスト・文書化済み。
+- ワークスペース全体の最終検証: `CARGO_BUILD_JOBS=1` で全 12 クレートの
+  `cargo test` が成功（失敗 0。TPM の `#[ignore]` 2 件は別途 swtpm で実実行し成功）。
+  `cargo clippy --workspace --all-targets -- -D warnings` も警告なし。
+- `docs/development-plan.md` のフェーズ2タスク 4 件を `[x]` に更新し、検証証跡を記載。
+- 残る既知の制限（フェーズ2の範囲外・将来作業）:
+  - 実機 TPM での検証は未実施（swtpm のみ）。盗難耐性・署名性能の実測は実機が必要。
+  - 実環境の NAT 種別調査と relay 要否判断は未了（フェーズ1からの継続）。
+  - M2 バイナリ（`qorynth-signal` の引数処理と `SignalServer::run` 配線）は未実装。
+  - 自己離脱（ローカルノードの stepdown）は手動 decommission のまま。
