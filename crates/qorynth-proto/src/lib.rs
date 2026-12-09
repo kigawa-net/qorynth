@@ -1,5 +1,6 @@
 //! Version 1 wire types, signed payloads, and framing for Qorynth.
 
+pub mod approval;
 pub mod auth;
 
 mod frame;

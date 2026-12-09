@@ -1211,6 +1211,14 @@ dependencies = [
 [[package]]
 name = "qorynth-approval"
 version = "0.0.0"
+dependencies = [
+ "postcard",
+ "qorynth-proto",
+ "ring",
+ "serde",
+ "sha2",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "qorynth-cli"
