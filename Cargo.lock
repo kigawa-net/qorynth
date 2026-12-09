@@ -1214,9 +1214,11 @@ version = "0.0.0"
 dependencies = [
  "postcard",
  "qorynth-proto",
+ "redb",
  "ring",
  "serde",
  "sha2",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 

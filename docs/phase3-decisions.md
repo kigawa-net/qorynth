@@ -42,10 +42,25 @@
   origin・UV・BE・challenge・署名・カウンタの偽造拒否、Tier D の 3 票失敗・
   4 票成功・復旧鍵 1/2 の境界。`UsedNonces` の postcard 往復（永続化準備）。
 
-## 残件（P3-2 以降）
+## P3-2: 承認状態の永続化（redb）
 
-- 承認状態の永続化: `DeviceSet`＋`UsedNonces`＋受理済み証明書の redb 格納
-  （`store_redb` と同型）。`UsedNonces` は `Vec` 保持にして postcard 往復を確認済み。
+- `qorynth-approval/src/store.rs` に `ApprovalStore` を追加（`store_redb` と同型）。
+  1 ファイルに `device_set`＋`nonces`（META テーブル、単一トランザクションで原子保存）、
+  受理済み `ApprovalCert`（CERTS テーブル、キーは postcard 符号化の SHA-256）。
+- 同じ challenge への追加入力は符号化が変わるため別キーで保存され、
+  先に受理した記録を上書きしない（監査証跡として残る）。
+- 再起動後の見え方: 保存した版・suspend 状態・使用済み nonce がそのまま戻る。
+  未保存の比較的新しい状態は失われるが、fail-closed（古い版に束縛された承認は
+  `StaleDeviceSet` で拒否される）なので安全性は落ちない。
+- 検証: `tests/approval_store.rs` 3 件（空読み・往復再開・suspend の可視性）。
+- redb 5.0 の操作はエラーの型が操作ごとに異なる（`DatabaseError` /
+  `TransactionError` / `TableError` / `CommitError` …）ため、文字列化した
+  単一 `Database(String)` 変種に畳む方針（`store_redb` は openraft の
+  `StorageError` に畳んでいる）。
+
+## 残件（P3-3 以降）
+
+- 承認状態の永続化は P3-2 で完了（`ApprovalStore`）。
 - Raft への組込み（適用関数の再検証）はフェーズ4の状態機械と合わせて設計する。
 - CLI: 端末登録ファイルの運用コマンド（`member` と同型の file 駆動を想定）。
 - 未解決（architecture.md §2.2）: 「Signal 全停止＋全台再起動で承認経路が失われる」

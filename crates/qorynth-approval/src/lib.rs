@@ -13,6 +13,10 @@
 //! - signature-counter regression rejects the vote (clone suspicion);
 //! - device-set mutations always bump the version, invalidating in-flight approvals.
 
+pub mod store;
+
+pub use store::{ApprovalStore, ApprovalStoreError};
+
 use qorynth_proto::{
     approval::{
         ApprovalCert, ApprovalChallenge, ApprovalError as WireError, ApprovalTier,

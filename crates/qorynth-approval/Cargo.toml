@@ -4,7 +4,9 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+postcard.workspace = true
 qorynth-proto.workspace = true
+redb = "5.0.0"
 ring = { workspace = true, features = ["std"] }
 serde.workspace = true
 sha2.workspace = true
@@ -13,3 +15,4 @@ thiserror.workspace = true
 [dev-dependencies]
 postcard.workspace = true
 ring = { workspace = true, features = ["std"] }
+tempfile.workspace = true
