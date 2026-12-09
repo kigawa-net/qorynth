@@ -58,14 +58,33 @@
   単一 `Database(String)` 変種に畳む方針（`store_redb` は openraft の
   `StorageError` に畳んでいる）。
 
-## 残件（P3-3 以降）
+## P3-3: CLI による端末集合ファイルの運用
 
-- 承認状態の永続化は P3-2 で完了（`ApprovalStore`）。
+- `qorynth device` コマンドを追加（`member` と同型のファイル駆動）:
+  `init`（空集合＋ポリシー作成）、`enroll`（資格情報の登録。`--backup-eligible`
+  を付けると fail-closed で拒否される）、`suspend`/`unsuspend`（版上げを伴う隔離）、
+  `list`、`verify`（証明書ファイルのワンショット検証。tier は operation から決定。
+  リプレイ保護の権威はノード側の永続 nonce であり、ワンショットである旨を表示する）。
+- ライブラリ側の追加: `ApprovalPolicy` に Serialize 導出、
+  `DeviceSetFile { policy, set }`（postcard 符号化・復号）、
+  `DeviceRegistry::from_parts`（ファイルからの再構築）。
+- 検証: `qorynth-cli/tests/device.rs`（バイナリ経由 E2E。
+  init→enroll→list→BE拒否→suspend→unsuspend→Lock証明書のverify成功→
+  suspend後の同一証明書は `StaleDeviceSet` で拒否）。
+- `AAGUID` の CLI 形式は 32 桁小文字 hex（テスト値は `test-auth-000001` の符号化）。
+
+## ノード直結の承認投入口（architecture §2.2 の未解決事項への回答）
+
+- 決定: ノード直結の投入口を設ける。理由: 承認の検証はノード側が独立に行い、
+  リレー（Signal・approval サービス）は信頼点ではないため、経路を増やしても
+  信頼の構造は変わらない。Signal 全停止＋全台再起動でも、既知アドレスへの
+  直接投入で有効化できる（可用性の向上のみ、安全性は不変）。
+- 実装はフェーズ4の状態機械と合わせて行う（投入口＝Raft 提案の受付であり、
+  適用関数の再検証と一体で設計する必要があるため）。
+
+## 残件（フェーズ4へ引き継ぎ）
+
 - Raft への組込み（適用関数の再検証）はフェーズ4の状態機械と合わせて設計する。
-- CLI: 端末登録ファイルの運用コマンド（`member` と同型の file 駆動を想定）。
-- 未解決（architecture.md §2.2）: 「Signal 全停止＋全台再起動で承認経路が失われる」
-  問題。P3-1 時点の判断案: ノード直結の承認投入口を設ける（検証はノード側なので
-  経路を増やしても信頼点は増えない）。P3-2 で確定し、必要なら `qorynth-node` に
-  投入口を追加する。
+- ノード直結の承認投入口の実装（上記決定に基づく。Raft 提案の受付として実装）。
 - 実機 WebAuthn（AAGUID 許可リストの運用値、attestation 形式・検証ライブラリ、
   RP ID ドメイン保全）は【要確認】のまま。テストは合成 assertion で代替する。

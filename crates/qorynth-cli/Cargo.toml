@@ -9,6 +9,8 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 pem.workspace = true
+postcard.workspace = true
+qorynth-approval.workspace = true
 qorynth-pki.workspace = true
 qorynth-proto.workspace = true
 rand.workspace = true
@@ -17,4 +19,6 @@ rustls-pki-types.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
+ring = { workspace = true, features = ["std"] }
+sha2.workspace = true
 tempfile.workspace = true

@@ -37,7 +37,7 @@ const P256_SPKI_PREFIX: &[u8] = &[
 ];
 
 /// Policy every vote in this registry must satisfy.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ApprovalPolicy {
     pub cluster: ClusterId,
     /// WebAuthn Relying Party ID; votes must carry `SHA-256(rp_id)` as `rpIdHash`.
@@ -46,6 +46,25 @@ pub struct ApprovalPolicy {
     pub allowed_origins: Vec<String>,
     /// AAGUIDs accepted at enrollment. Empty denies every enrollment.
     pub allowed_aaguids: Vec<[u8; 16]>,
+}
+
+/// Operator-side device-set file: the enrollment policy plus the versioned
+/// set. Nodes load this at startup (and replace it on Tier D updates); the
+/// authoritative runtime state additionally lives in [`ApprovalStore`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DeviceSetFile {
+    pub policy: ApprovalPolicy,
+    pub set: DeviceSet,
+}
+
+impl DeviceSetFile {
+    pub fn encode(&self) -> Result<Vec<u8>, postcard::Error> {
+        postcard::to_allocvec(self)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, postcard::Error> {
+        postcard::from_bytes(bytes)
+    }
 }
 
 /// One enrolled terminal credential.
@@ -108,6 +127,11 @@ impl DeviceRegistry {
             policy,
             set: DeviceSet::default(),
         }
+    }
+
+    /// Rebuild from persisted parts (operator file or store snapshot).
+    pub fn from_parts(policy: ApprovalPolicy, set: DeviceSet) -> Self {
+        Self { policy, set }
     }
 
     pub fn policy(&self) -> &ApprovalPolicy {

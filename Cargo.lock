@@ -1228,11 +1228,15 @@ version = "0.0.0"
 dependencies = [
  "clap",
  "pem",
+ "postcard",
+ "qorynth-approval",
  "qorynth-pki",
  "qorynth-proto",
  "rand 0.9.5",
  "rcgen",
+ "ring",
  "rustls-pki-types",
+ "sha2",
  "tempfile",
 ]
 
