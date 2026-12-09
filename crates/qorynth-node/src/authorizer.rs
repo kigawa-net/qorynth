@@ -73,6 +73,9 @@ impl PeerAuthorizer for SnapshotAuthorizer {
         .map_err(|error| denied(&error.to_string()))?;
 
         let snapshot = self.snapshot.read().unwrap_or_else(PoisonError::into_inner);
+        if verified.cluster != snapshot.cluster {
+            return Err(denied("certificate cluster does not match"));
+        }
         let entry = snapshot
             .by_fingerprint(&CertFingerprint::from_der(leaf))
             .ok_or_else(|| denied("certificate fingerprint is not registered"))?;

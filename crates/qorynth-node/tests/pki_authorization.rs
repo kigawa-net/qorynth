@@ -235,3 +235,50 @@ async fn revoked_member_is_rejected_after_the_snapshot_changes() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn certificate_from_another_cluster_is_rejected() -> TestResult {
+    use qorynth_transport::PeerAuthorizer as _;
+
+    let at = now();
+    let root = RootCa::new_self_signed(CaProfile::root("Qorynth test root"), leaf_key(), at)?;
+    let intermediate = root.issue_intermediate(
+        CaProfile::intermediate("Qorynth node CA", CertRole::Node),
+        leaf_key(),
+        at,
+    )?;
+    let cluster = ClusterId::new("test-cluster")?;
+    let other = ClusterId::new("other-cluster")?;
+    let member_key = leaf_key();
+    let member_leaf = intermediate.issue_leaf(
+        LeafSubject::Spki(&member_key.public_key_der()),
+        &LeafProfile::new(CertRole::Node, cluster.clone(), LeafValidity::Software),
+        at,
+    )?;
+    let foreign_leaf = intermediate.issue_leaf(
+        LeafSubject::Spki(&member_key.public_key_der()),
+        &LeafProfile::new(CertRole::Node, other, LeafValidity::Software),
+        at,
+    )?;
+
+    // The foreign leaf has the same node key registered, but its SAN cluster differs.
+    let snapshot = AuthorizationSnapshot {
+        cluster,
+        log_id: 1,
+        entries: vec![entry(&member_key, &member_leaf, 1, true)],
+        issued_at_epoch_secs: at.as_secs(),
+    };
+    let authorizer = SnapshotAuthorizer::new(
+        root.certificate_der().clone(),
+        intermediate.certificate_der().clone(),
+        Arc::new(RwLock::new(snapshot)),
+    );
+    let result = authorizer.authorize(&foreign_leaf, &[intermediate.certificate_der().clone()]);
+    assert!(
+        result.is_err(),
+        "a leaf issued for another cluster must be rejected"
+    );
+    // The correctly-clustered leaf is still admitted.
+    authorizer.authorize(&member_leaf, &[intermediate.certificate_der().clone()])?;
+    Ok(())
+}

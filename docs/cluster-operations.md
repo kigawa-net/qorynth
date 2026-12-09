@@ -125,4 +125,4 @@ qorynth-node run --cluster-file cluster.pkg \
 | learner→voter / voter 離脱 | `qorynth-consensus/tests/cluster.rs` |
 | learner→voter 自動昇格 | `qorynth-consensus/tests/cluster.rs` |
 | package 変更時の genesis 強制 | `qorynth-cli/tests/cluster.rs` |
-| TPM 鍵の発行→認可（要 swtpm） | `qorynth-tpm/tests/tpm_issuance.rs`（`#[ignore]`、`TCTI` が必要） |
+| TPM 鍵の発行→認可（要 swtpm） | `qorynth-tpm/tests/tpm_issuance.rs`（`#[ignore]`、`TCTI` が必要。2026-12-09 に disposable swtpm で 2 件とも成功を確認。EK なし製造＋実行ごとに fresh な state が必要。下記参照） |

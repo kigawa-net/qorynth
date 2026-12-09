@@ -250,3 +250,26 @@ qorynth ca verify --chain node-leaf/cert.pem node-ca/cert.pem --root root/cert.p
   ローカルノードは自分自身を stepdown させない（手動 decommission）。
 - 検証: consensus `cluster.rs` に離脱・冪等・最終 voter 拒否のテスト、
   `package_sync.rs` の E2E に離脱の収束を追加。
+
+## SAN cluster の強制と TPM テストの実実行（P2-8 補完）
+
+- `SnapshotAuthorizer::authorize` が `verified.cluster != snapshot.cluster` を拒否する
+  ようにした（`verify_leaf_chain` は SAN を解釈するが、呼び出し側が `None` を渡すと
+  cluster の突合せが無かった）。role は従来どおり登録エントリと突合せする。
+  これで `qorynth-signal/src/lib.rs` の `TODO(phase 2)` は解消:
+  Register の node_id 照合は `server::process` が `IdentityMismatch` で実施済みで、
+  残りの SAN cluster/role 検証が authorizer 側で揃った。`run()` の TODO コメントを
+  実施箇所の記録に書き換えた（M2 バイナリの配線自体は将来作業）。
+- `pki_authorization.rs` に他 cluster 葉の拒否テストを追加（同一ノード鍵・登録済み
+  fingerprint でも SAN cluster が違えば拒否、正規 cluster は許可）。
+- TPM の `#[ignore]` 2 件を disposable swtpm で実実行し、両方成功を確認:
+  `persistent_identity_and_signing`、`tpm_key_is_issued_a_leaf_and_joins_the_snapshot`。
+  手順の要点: `swtpm_setup --tpm2 --tpmstate DIR` は `--createek` **なし**で製造する
+  （`--createek` は RSA EK を `0x81010001` に作り、テストのハンドル
+  `DEFAULT_PERSISTENT_HANDLE + 1` と衝突して `HandleOccupied` になる）。
+  起動は `swtpm socket --tpm2 --tpmstate dir=DIR --ctrl type=tcp,port=2322
+  --server type=tcp,port=2321 --flags startup-clear`、
+  `TCTI="swtpm:host=127.0.0.1,port=2321"` で `cargo test -p qorynth-tpm`。
+  テストは永続ハンドルを退避しないため、再実行には state の作り直しが必要。
+  2 つのテストバイナリは別ハンドル（+1 / +7）なので並列実行できるが、
+  確実なら `--test` ごとに分けて実行する。
